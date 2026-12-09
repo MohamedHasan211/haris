@@ -834,10 +834,46 @@ def cmd_tick(cfg, log, deep=False):
                           "تنضيف الملفات المؤقتة (تجريبي)" if c["dry_run"] else "تنضيف الملفات المؤقتة",
                           note, c["path"], c["bytes"], 0 if c["dry_run"] else 1, note))
     conn.commit()
+    maybe_sleep(conn, cfg, sample, log)
     write_report(conn, cfg, sample, fresh, cleaned, folder)
     write_status(conn, sample)
     log.info("tick: %d ملاحظة جديدة، %d عملية مسح", len(fresh), len(cleaned))
     return 0
+
+
+def sleep_decision(cfg, sample, running_tools):
+    """قرار النوم كدالة نقية، عشان يتفحص من غير ما نلمس الجهاز."""
+    if not cfg["safety"].get("power_actions_enabled"):
+        return "skip", "الخاصية مقفولة في الإعدادات"
+    idle_s = sample.get("idle_seconds")
+    idle_min = int(cfg["safety"].get("idle_minutes_before_sleep", 45))
+    if idle_s is None:
+        return "skip", "مش عارف الجهاز فاضي بقاله قد إيه"
+    if idle_s < idle_min * 60:
+        return "skip", "فيه استخدام حديث"
+    if not sample.get("on_ac"):
+        return "skip", "مش على الكهرباء"
+    if running_tools:
+        return "blocked", "أدوات شغالة: " + "، ".join(running_tools)
+    return "sleep", "الجهاز فاضي %d دقيقة وعلى الكهرباء" % (idle_s // 60)
+
+
+def maybe_sleep(conn, cfg, sample, log):
+    """بيسجّل القرار الأول، وبعدها بينفّذ لو مسموح."""
+    running = protected_tools_running()
+    verdict, reason = sleep_decision(cfg, sample, running)
+    if verdict == "skip":
+        return None
+    conn.execute("INSERT INTO actions(ts,kind,path,size_bytes,ok,note) VALUES(?,?,?,?,?,?)",
+                 (iso(), "sleep", None, 0, 0, "%s — %s" % (verdict, reason)))
+    conn.commit()
+    log.info("sleep: %s (%s)", verdict, reason)
+    if verdict == "blocked":
+        return {"verdict": verdict, "reason": reason}
+    if not IS_WINDOWS:
+        return {"verdict": verdict, "reason": reason}
+    run_cmd(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], timeout=15)
+    return {"verdict": verdict, "reason": reason}
 
 
 # ---------------------------------------------------------------- report
@@ -1297,6 +1333,20 @@ def cmd_self_test(cfg=None, log=None):
         check("عينة فاضية ما بتكسرش القواعد", isinstance(fs, list))
     except Exception as exc:
         check("عينة فاضية ما بتكسرش القواعد", False, repr(exc))
+
+    off = json.loads(json.dumps(cfg))
+    off["safety"]["power_actions_enabled"] = False
+    check("النوم مقفول افتراضيًا ما بينوّمش", sleep_decision(off, _synth(idle=99999, on_ac=True), [])[0] == "skip")
+    on = json.loads(json.dumps(cfg))
+    on["safety"]["power_actions_enabled"] = True
+    check("النوم بيفضل مقفول لو أداة شغالة",
+          sleep_decision(on, _synth(idle=99999, on_ac=True), ["reelcut.py"])[0] == "blocked")
+    check("النوم بيحصل لو فاضي وعلى الكهرباء ومفيش أدوات",
+          sleep_decision(on, _synth(idle=99999, on_ac=True), [])[0] == "sleep")
+    check("النوم ما بيحصلش وهو على البطارية",
+          sleep_decision(on, _synth(idle=99999, on_ac=False), [])[0] == "skip")
+    check("النوم ما بيحصلش لو فيه استخدام حديث",
+          sleep_decision(on, _synth(idle=60, on_ac=True), [])[0] == "skip")
 
     safety = cfg.get("safety", {})
     check("الحذف التلقائي محدود على temp", safety.get("allowed_cleanup") == ["temp"],
