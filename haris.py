@@ -629,6 +629,13 @@ FIX_LOG_PATH = ROOT / "fixes.txt"
 KNOWN_FOLDER_NAMES = ("Downloads", "Videos", "Pictures", "Documents", "Desktop")
 
 
+def fmt_free_gb(gb):
+    """قيمة بالجيجا (مش بايت) تتطبع كرقم حقيقي — من غير ما تتحوّل تاني."""
+    if gb is None:
+        return "n/a"
+    return "%.1f GB" % float(gb)
+
+
 def _free_gb(path):
     try:
         return shutil.disk_usage(path).free / GB
@@ -906,7 +913,7 @@ def run_self_fixes(conn, cfg, findings, log, dry_run=False):
     else:
         line = ("نقلت %s لـ%s (%s ملف، %s) — %s فاضي دلوقتي %s (كان %s)"
                 % (plan["name"], plan["dst"], fmt_num_i(removed), fmt_gb(total),
-                   Path(plan["src"]).anchor.rstrip("\\/"), fmt_gb(after or 0), fmt_gb(before or 0)))
+                   Path(plan["src"]).anchor.rstrip("\\/"), fmt_free_gb(after), fmt_free_gb(before)))
     fix_log(line)
     conn.execute("INSERT INTO actions(ts,kind,path,ok,note) VALUES(?,?,?,?,?)",
                  (iso(), "move_folder", plan["src"], 1, line))
@@ -1854,7 +1861,7 @@ def cmd_relocate(cfg, log):
     free_c_before = _free_gb(old_root.anchor)
     print("Old folder : %s (%s)" % (_p(old_root), fmt_gb(size)))
     print("New folder : %s" % _p(target))
-    print("Free space : C: %s, B: %s" % (fmt_gb(free_c_before or 0), fmt_gb(free_b or 0)))
+    print("Free space : C: %s, B: %s" % (fmt_free_gb(free_c_before), fmt_free_gb(free_b)))
     print("")
     if free_b is not None and free_b * GB < size * 1.1:
         print("MISMATCH B: does not have room for the folder. Nothing was moved.")
@@ -1897,19 +1904,32 @@ def cmd_relocate(cfg, log):
         return 1
     print("OK       tray launcher now runs: %s" % _p(target / "haris.py"))
 
-    print("3/5 running a scan from the new folder...")
+    print("3/5 closing the running copy, then scanning from the new folder...")
+    stopped_ok, stopped = stop_processes_from(old_root)
+    stopped2_ok, stopped2 = stop_processes_from(target)
+    pids = " ".join(x for x in (stopped, stopped2) if x).replace("\n", " ").strip()
+    if pids:
+        print("OK       stopped the running copy: pid %s" % pids)
+        time.sleep(1.5)
     env = dict(os.environ)
     env["HARIS_NO_SELF_FIX"] = "1"
     started = time.time()
     scan_ok, scan_out = False, ""
-    try:
-        proc = subprocess.run([_p(py), _p(target / "haris.py"), "now"], cwd=_p(target),
-                              capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              env=env, timeout=900)
-        scan_ok = proc.returncode == 0
-        scan_out = ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:]
-    except Exception as exc:
-        scan_out = "%s: %s" % (type(exc).__name__, exc)
+    for attempt in (1, 2):
+        try:
+            proc = subprocess.run([_p(py), _p(target / "haris.py"), "now"], cwd=_p(target),
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  env=env, timeout=900)
+            scan_ok = proc.returncode == 0
+            scan_out = ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:]
+        except Exception as exc:
+            scan_ok = False
+            scan_out = "%s: %s" % (type(exc).__name__, exc)
+        if scan_ok:
+            break
+        if attempt == 1:
+            stop_processes_from(target)
+            time.sleep(3)
     latest = target / "latest.md"
     fresh = latest.exists() and latest.stat().st_mtime >= started - 5
     if not (scan_ok and fresh):
@@ -1921,10 +1941,8 @@ def cmd_relocate(cfg, log):
         return 1
     print("OK       scan from B: finished, report written at %s" % _p(latest))
 
-    print("4/5 closing the old copy and removing it...")
-    stopped_ok, stopped = stop_processes_from(old_root)
-    if stopped:
-        print("OK       stopped the old background copy: pid %s" % stopped.replace("\n", " "))
+    print("4/5 removing the old folder...")
+    stop_processes_from(old_root)
     ok2, _c2, _t2, bad2 = copy_tree_verified(old_root, target)
     if not ok2:
         print("MISMATCH the last sync did not verify, so the old folder stays.")
@@ -1951,8 +1969,8 @@ def cmd_relocate(cfg, log):
     print("")
     print("Done. Haris now lives in %s" % _p(target))
     print("Free space on C: %s before, %s now (freed %s)"
-          % (fmt_gb(free_c_before or 0), fmt_gb(free_c_after or 0),
-             fmt_gb((free_c_after or 0) - (free_c_before or 0))))
+          % (fmt_free_gb(free_c_before), fmt_free_gb(free_c_after),
+             fmt_free_gb((free_c_after or 0) - (free_c_before or 0))))
     print("Reports and settings moved with it, so nothing is flagged twice.")
     print("Next scan: the scheduled task, every 30 minutes.")
     return 0
@@ -2271,6 +2289,10 @@ def cmd_self_test(cfg=None, log=None):
         _sh.rmtree(base, ignore_errors=True)
     except Exception as exc:
         check("self-fix pipeline", False, repr(exc))
+
+    # أرقام المساحة الحرة بتتطبع كأرقام حقيقية
+    check("free space prints as a real number, not 0.0", fmt_free_gb(19.6) == "19.6 GB", fmt_free_gb(19.6))
+    check("free space of nothing says n/a", fmt_free_gb(None) == "n/a", fmt_free_gb(None))
 
     # برامج مايكروسوفت وجوجل مش "جديدة"
     for nm in ("MicrosoftEdgeUpdateTaskMachineCore", "MicrosoftEdgeUpdateTaskMachineUA",
