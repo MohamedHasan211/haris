@@ -458,6 +458,28 @@ def probe_temperature():
         return None
 
 
+# البرامج اللي بتحطها مايكروسوفت أو جوجل أو OneDrive بنفسها مش "برنامج جديد" — دي بتتحدّث لوحدها
+_VENDOR_NAMES = ("microsoft", "windows", "onedrive", "google", "edge", "msedge",
+                 "googleupdate", "skype", "teams", "office", "defender", "securityhealth",
+                 "windowsdefender", "microsoftedgeupdate", "microsoftedgestartup")
+_VENDOR_PATHS = ("\\windows\\", "\\microsoft\\edge", "\\microsoft\\onedrive",
+                 "\\google\\update", "\\program files\\google", "\\program files (x86)\\google",
+                 "\\appdata\\local\\microsoft\\onedrive", "\\microsoftedge")
+
+
+def vendor_owned(name, command=""):
+    """True لو العنصر تبع مايكروسوفت/جوجل/OneDrive نفسهم — مش حاجة المستخدم حطها."""
+    n = (name or "").strip().lower()
+    c = (command or "").strip().lower()
+    for v in _VENDOR_NAMES:
+        if n.startswith(v) or ("\\" + v) in n or ("/" + v) in n:
+            return True
+    for frag in _VENDOR_PATHS:
+        if frag in c:
+            return True
+    return False
+
+
 def startup_items():
     """البرامج اللي بتقوم مع ويندوز: ريجستري + فولدر Startup + المهام المجدولة."""
     items = []
@@ -480,6 +502,8 @@ def startup_items():
                             name, val, _ = winreg.EnumValue(k, i)
                         except OSError:
                             break
+                        if vendor_owned(name, str(val)):
+                            continue
                         items.append({"kind": "registry", "name": name, "command": str(val)[:400],
                                       "source": label})
                         i += 1
@@ -492,6 +516,8 @@ def startup_items():
         try:
             if folder and os.path.isdir(folder):
                 for entry in os.listdir(folder):
+                    if vendor_owned(entry):
+                        continue
                     if entry.lower().endswith(".lnk") or entry.lower().endswith(".url"):
                         items.append({"kind": "startup_folder", "name": entry,
                                       "command": os.path.join(folder, entry), "source": "Startup folder"})
@@ -511,6 +537,8 @@ def startup_items():
                 continue
             name, next_run, status = parts[0], parts[1], parts[2]
             if name.startswith("\\Microsoft\\") or name.startswith("\\Mozilla") or name.startswith("\\Haris\\"):
+                continue
+            if vendor_owned(name, parts[8] if len(parts) > 8 else ""):
                 continue
             items.append({"kind": "scheduled_task", "name": name,
                           "command": (parts[8] if len(parts) > 8 else "")[:400], "source": "Task Scheduler"})
@@ -1216,6 +1244,9 @@ def cmd_tick(cfg, log, deep=False):
                           "تنضيف الملفات المؤقتة (تجريبي)" if c["dry_run"] else "تنضيف الملفات المؤقتة",
                           note, c["path"], c["bytes"], 0 if c["dry_run"] else 1, note))
     conn.commit()
+    if kv_get(conn, "vendor_prune_done") != "1":
+        prune_vendor_findings(conn, log)
+        kv_set(conn, "vendor_prune_done", "1")
     try:
         fixed = run_self_fixes(conn, cfg, fresh or findings, log)
         for line in fixed:
@@ -1502,11 +1533,29 @@ def startup_short(names, count, when_iso=None):
 _SEV_RANK = {"high": 3, "medium": 2, "low": 1}
 
 
+def prune_vendor_findings(conn, log):
+    """بيمسح التحذيرات الغلط القديمة اللي كانت بتعدّ برامج مايكروسوفت وجوجل كأنها جديدة."""
+    try:
+        rows = conn.execute("SELECT id, title_ar, detail_ar FROM findings WHERE rule='startup_new'").fetchall()
+    except Exception:
+        return 0
+    gone = 0
+    for r in rows:
+        text = "%s %s" % (r["title_ar"] or "", r["detail_ar"] or "")
+        if vendor_owned(text):
+            conn.execute("DELETE FROM findings WHERE id=?", (r["id"],))
+            gone += 1
+    if gone:
+        conn.commit()
+        log.info("prune: شلت %d تحذير قديم عن برامج مايكروسوفت/جوجل", gone)
+    return gone
+
+
 def self_service_text(f):
-    """سطر العلم: haris ينفذها لوحده لما تقولي، ولا محتاجة إيدك."""
+    """سطر العلم: haris بينفذها لوحده في الدورة الجاية، ولا محتاجة إيدك."""
     if f.get("self_service"):
-        return "أيوه — قولي «اعملها» وأنا أنفذها، ومش بنفذ حاجة من غير ما تقول"
-    return "لأ — دي محتاجة إيدك"
+        return "أيوه — بعملها لوحدي في الدورة الجاية، ومش محتاج منك حاجة"
+    return "لأ — دي محتاجة إيدك، ومش هلمسها"
 
 
 def worst_finding(conn, hours=24):
@@ -2178,8 +2227,9 @@ def cmd_self_test(cfg=None, log=None):
               str([f["rule"] for f in got if not f.get("fix_ar")]))
         check("every finding says whether haris can do it alone",
               all(isinstance(f.get("self_service"), bool) for f in got))
-        check("a fix haris can do itself still waits for his word",
-              all("قولي" in self_service_text(f) for f in got if f.get("self_service")))
+        check("a fix haris can do itself does not wait for his word",
+              all("قولي" not in self_service_text(f) and "بعملها لوحدي" in self_service_text(f)
+                  for f in got if f.get("self_service")))
     except Exception as exc:
         check("fix lines for every finding", False, repr(exc))
 
@@ -2221,6 +2271,17 @@ def cmd_self_test(cfg=None, log=None):
         _sh.rmtree(base, ignore_errors=True)
     except Exception as exc:
         check("self-fix pipeline", False, repr(exc))
+
+    # برامج مايكروسوفت وجوجل مش "جديدة"
+    for nm in ("MicrosoftEdgeUpdateTaskMachineCore", "MicrosoftEdgeUpdateTaskMachineUA",
+               "OneDrive Standalone Update Task-S-1-5-21", "OneDrive Reporting Task-S-1-5-21",
+               "GoogleUpdaterTaskSystem", "MicrosoftEdgeAutoLaunch"):
+        check("vendor startup entry ignored: %s" % nm, vendor_owned(nm, ""), nm)
+    check("a real third-party startup entry is still flagged",
+          not vendor_owned("AnyDesk", r"C:\Program Files (x86)\AnyDesk\AnyDesk.exe"), "AnyDesk")
+    check("a random tool installed by the user is still flagged", not vendor_owned("reelcut", ""), "reelcut")
+    check("self-service line does not ask him to say go",
+          "قولي" not in self_service_text({"self_service": True}) and "بعملها لوحدي" in self_service_text({"self_service": True}))
 
     # النقل الذاتي: بيرفض يشتغل على غير ويندوز، وبيسكت التصليح الذاتي وقت النقل
     check("relocate refuses to run outside Windows", IS_WINDOWS or cmd_relocate({"self_fix": {}}, None) == 1)
