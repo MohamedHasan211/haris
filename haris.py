@@ -2696,6 +2696,232 @@ def update_latest_move():
         return False
 
 
+# ---------------------------------------------------------------- الطلبات بالعربي
+AR_FOLD = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه",
+                         "ؤ": "و", "ئ": "ي", "ـ": "", "ﻻ": "لا", "٠": "0", "١": "1",
+                         "٢": "2", "٣": "3", "٤": "4", "٥": "5", "٦": "6", "٧": "7",
+                         "٨": "8", "٩": "9"})
+
+YES_WORDS = ("ايوه", "أيوه", "ايوا", "ايوة", "تمام", "ماشي", "اكد", "أكد", "نفذ",
+             "yes", "y", "ok", "okay", "go")
+
+
+def _norm_ar(text):
+    """توحيد الكتابة: تشكيل، همزات، تاء مربوطة، ومسافات."""
+    t = (text or "").strip().lower().translate(AR_FOLD)
+    t = re.sub(r"[\u064B-\u0652\u0670]", "", t)
+    t = re.sub(r"[^\w\s\u0600-\u06FF:/.]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+ASK_INTENTS = [
+    # (الاسم، كلمات، نوع، شرح بالعربي)
+    ("bin", ("السله", "سله", "المحذوفات", "recycle", "bin"), "destructive", "أفضّي سلة المحذوفات"),
+    ("migrate", ("انقل", "نقل", "هات من", "فيديوهات", "فيديو", "تنزيلات", "downloads", "محتوي الفولدر"), "destructive", "أنقل الفيديوهات والتنزيلات لـ B:"),
+    ("relocate", ("انقل نفسك", "نقل نفسك", "حول نفسك"), "destructive", "أنقل الأداة نفسها لـ B:"),
+    ("stop", ("وقف", "هود", "هوّد", "اقفل", "اطفي", "ايقاف", "stop"), "destructive", "أوقف الفحص التلقائي والمؤشر"),
+    ("space", ("فضي", "فضا", "مساحه", "مساحة", "جيجا", "نضف", "نظف", "كاش", "تمب", "temp", "space", "فاضي", "زحمه", "مليان"), "destructive", "أفضّي مساحة على C:"),
+    ("report", ("تقرير", "التقرير", "ارقام", "الارقام", "ملخص", "report", "اخر تقرير"), "safe", "أقرا لك آخر تقرير"),
+    ("status", ("حاله", "حالة", "اخبار", "الاخبار", "status", "اخر فحص"), "safe", "أقول لك آخر فحص"),
+    ("startup", ("بتقوم مع ويندوز", "التشغيل التلقائي", "ستارت اب", "startup", "برامج التشغيل", "مع الويندوز"), "safe", "أعرض البرامج اللي بتقوم مع ويندوز"),
+    ("update", ("حدث نفسك", "حدث", "تحديث", "update"), "safe", "أقول لك سطر التحديث"),
+    ("doctor", ("فحص", "doctor", "بايظ", "مشكله", "مشكله"), "safe", "أعمل فحص للأداة نفسها"),
+]
+
+
+def classify_request(text):
+    """بيرجع (الاسم، الشرح) أو (None، None) — ومابيخمنش أبدًا في حاجة بتتمسح."""
+    norm = _norm_ar(text)
+    if not norm:
+        return None, None
+    best = None
+    for name, keys, kind, desc in ASK_INTENTS:
+        for key in keys:
+            if _norm_ar(key) in norm:
+                score = len(key)
+                if best is None or score > best[0]:
+                    best = (score, name, kind, desc)
+    if not best:
+        return None, None
+    return best[1], best[3]
+
+
+def _ask_help_ar():
+    lines = ["مش فاهم الطلب ده، ومش هخمن في حاجة بتتمسح.", "أقدر أعمل الحاجات دي:"]
+    for _name, _keys, _kind, desc in ASK_INTENTS:
+        lines.append("- %s" % desc)
+    lines.append("اكتبها زي ما هي، أو استخدم الأوامر: haris space / migrate / report / status")
+    return "\n".join(lines)
+
+
+def _startup_list_ar(conn):
+    rows = conn.execute("SELECT name, kind FROM startup_items ORDER BY name").fetchall()
+    if not rows:
+        return "مفيش برامج مسجلة عندي لسه — أول فحص بيجيبها."
+    out = ["البرامج اللي بتقوم مع ويندوز (%d):" % len(rows)]
+    for r in rows[:20]:
+        out.append("- %s (%s)" % (r["name"], r["kind"] or ""))
+    return "\n".join(out)
+
+
+def _report_summary_ar():
+    try:
+        text = LATEST_PATH.read_text(encoding="utf-8")
+    except Exception:
+        return "مفيش تقرير لسه — شغّل haris now."
+    keep, started = [], False
+    for line in text.splitlines():
+        if line.startswith("<!--"):
+            continue
+        if line.startswith("## "):
+            if started:
+                break
+            started = True
+        if started:
+            keep.append(line)
+        if len(keep) > 25:
+            break
+    return "\n".join(keep) if keep else text[:800]
+
+
+def _ask_preview(intent, cfg, log):
+    """قبل أي حاجة بتتمسح: الحجم والعدد."""
+    if intent == "space":
+        state = measure_space(cfg, log)
+        safe = [t for t in state.get("targets", []) if t["cat"] == "safe"]
+        total = sum(t["size_bytes"] for t in safe)
+        rec = state.get("recycle") or {}
+        total += rec.get("size_bytes") or 0
+        lines = ["هفضّي الأماكن الآمنة دي: %s في %s ملف."
+                 % (fmt_gb(total), fmt_num_i(sum(t["files"] for t in safe) + (rec.get("files") or 0)))]
+        for t in sorted(safe, key=lambda x: -x["size_bytes"])[:6]:
+            if t["size_bytes"]:
+                lines.append("- %s: %s" % (t["label"], fmt_gb(t["size_bytes"])))
+        if rec.get("size_bytes"):
+            lines.append("- سلة المحذوفات كلها: %s (%s ملف)" % (fmt_gb(rec["size_bytes"]), fmt_num_i(rec.get("files") or 0)))
+        return "\n".join(lines)
+    if intent == "migrate":
+        home = os.path.expanduser("~")
+        lines, total, files = [], 0, 0
+        for name, dst in (("Videos", "B:\\Videos"), ("Downloads", "B:\\Downloads")):
+            src = os.path.join(home, name)
+            if os.path.isdir(src):
+                r = scan_folder(src, budget_seconds=8, budget_entries=200000)
+                total += r["size_bytes"]
+                files += r["files"]
+                lines.append("- %s → %s: %s (%s ملف)" % (src, dst, fmt_gb(r["size_bytes"]), fmt_num_i(r["files"])))
+        if not lines:
+            return "مفيش فولدر فيديوهات أو تنزيلات ألاقيه."
+        return "هنقل: %s في %s ملف، وكل ملف بيتحقق قبل ما يتمسح من C:\n%s" % (fmt_gb(total), fmt_num_i(files), "\n".join(lines))
+    if intent == "bin":
+        for key, label, path, cat in _space_targets():
+            if cat == "recycle" and os.path.isdir(path):
+                r = scan_folder(path, budget_seconds=8, budget_entries=200000)
+                return "سلة المحذوفات فيها %s في %s ملف، وده مش هيرجع." % (fmt_gb(r["size_bytes"]), fmt_num_i(r["files"]))
+        return "سلة المحذوفات فاضية أو مش لاقيها."
+    if intent == "relocate":
+        size = tree_size_bytes(ROOT)
+        return "هنقل الأداة نفسها (%s، %s ملف) لـ B:\\haris." % (fmt_gb(size), fmt_num_i(
+            sum(len(f) for _r, _d, f in os.walk(ROOT))))
+    if intent == "stop":
+        return "هوقف الفحص التلقائي كل 30 دقيقة والمؤشر. الملفات والتقارير بتفضل مكانها."
+    return ""
+
+
+def _ask_execute(intent, cfg, log):
+    if intent == "space":
+        return cmd_space(cfg, log)
+    if intent == "migrate":
+        return cmd_migrate(cfg, log)
+    if intent == "bin":
+        for key, label, path, cat in _space_targets():
+            if cat == "recycle" and os.path.isdir(path):
+                freed, removed, failed = _purge(path, 0)
+                print("اتنضفت سلة المحذوفات: %s (%s ملف)." % (fmt_gb(freed), fmt_num_i(removed)))
+                fix_log("فضيت سلة المحذوفات: %s (%s ملف)" % (fmt_gb(freed), fmt_num_i(removed)))
+                return 0
+        print("مفيش سلة محذوفات ألاقيها.")
+        return 0
+    if intent == "relocate":
+        return cmd_relocate(cfg, log)
+    if intent == "stop":
+        return cmd_uninstall(cfg, log)
+    return 1
+
+
+def _ask_safe(intent, cfg, log, conn):
+    if intent == "report":
+        print(_report_summary_ar())
+        return 0
+    if intent == "status":
+        return cmd_status(cfg, conn)
+    if intent == "startup":
+        print(_startup_list_ar(conn))
+        return 0
+    if intent == "update":
+        print("سطر واحد يجيب آخر نسخة:")
+        print('git clone --depth 1 https://github.com/MohamedHasan211/haris $env:TEMP\h6; '
+              'Copy-Item "$env:TEMP\h6\haris.py" "$env:USERPROFILE\haris\haris.py" -Force')
+        return 0
+    if intent == "doctor":
+        return cmd_doctor(cfg, log)
+    return 1
+
+
+def cmd_ask_loop(cfg, log):
+    """الشكل التفاعلي: دبل كليك على ask.bat، اكتب طلبك، اقرا الرد."""
+    print("هارس — أكتب طلبك بالعربي، و«خروج» عشان تخلص.")
+    while True:
+        try:
+            line = input("> ")
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            break
+        except Exception:
+            break
+        if _norm_ar(line) in ("خروج", "اخرج", "اقفل", "exit", "quit"):
+            break
+        if not line.strip():
+            continue
+        try:
+            cmd_ask(cfg, log, line)
+        except Exception as exc:
+            print("حصلت مشكلة: %s" % exc)
+        print("")
+    return 0
+
+
+def cmd_ask(cfg, log, text, assume_yes=False):
+    """طلبات بالعربي: بيفهم، بيورّي الحجم والعدد قبل أي حاجة بتتمسح، ومابيخمنش."""
+    intent, desc = classify_request(text)
+    if not intent:
+        print(_ask_help_ar())
+        return 0
+    conn = connect()
+    kind = next(k for n, _kw, k, _d in ASK_INTENTS if n == intent)
+    if kind != "destructive":
+        print("تمام — %s." % desc)
+        return _ask_safe(intent, cfg, log, conn)
+    preview = _ask_preview(intent, cfg, log)
+    print("الطلب: %s" % desc)
+    if preview:
+        print(preview)
+    if not assume_yes:
+        if sys.stdin is not None and sys.stdin.isatty():
+            try:
+                answer = input("\nأكتب «أيوه» عشان أنفذ، أو أي حاجة تانية للرجوع: ")
+            except Exception:
+                answer = ""
+            if _norm_ar(answer) not in [_norm_ar(w) for w in YES_WORDS]:
+                print("مفيش حاجة اتعملت.")
+                return 0
+        else:
+            print("\nمحتاج تأكيد: أعد نفس الطلب مع --yes")
+            return 3
+    fix_log("طلب بالعربي: %s" % text.strip())
+    return _ask_execute(intent, cfg, log)
+
+
 def cmd_migrate(cfg, log):
     """بيفضي سلة المحذوفات، وبينقل محتوى الفيديوهات والتنزيلات لـ B:، وبيتحقق من كل ملف."""
     print("Haris - free C: by moving to B:")
@@ -3335,6 +3561,19 @@ def cmd_self_test(cfg=None, log=None):
     except Exception as exc:
         check("space job", False, repr(exc))
 
+    # الطلبات بالعربي: بيفهم اللي يعرفه، ومابيخمنش في اللي ميعرفهوش
+    for text, want in (("فضي مساحة", "space"), ("فضّي المساحة", "space"), ("نضّف الجهاز", "space"),
+                       ("انقل الفيديوهات الكبيرة", "migrate"), ("شيل السلة", "bin"),
+                       ("التقرير", "report"), ("الأرقام", "report"), ("وقف", "stop"),
+                       ("حدث نفسك", "update"), ("البرامج اللي بتقوم مع ويندوز", "startup"),
+                       ("انقل نفسك", "relocate"), ("اخر فحص", "status")):
+        got, _d = classify_request(text)
+        check("understands: %s" % text, got == want, "%s != %s" % (got, want))
+    for text in ("امسح الديسكتوب", "ازاي اطبخ مكرونة", "", "hello"):
+        got, _d = classify_request(text)
+        check("refuses to guess at: %s" % (text or "(empty)"), got is None, str(got))
+    check("an unknown request does not run anything", cmd_ask({"space": {}}, None, "امسح كل حاجة") == 0)
+
     # النقل لـ B: محتوى الفولدر — بيتحقق، ومابيغطيش، ومابيمسحش اللي مش متحقق
     try:
         import tempfile as _tf2
@@ -3476,9 +3715,16 @@ def _guard_std_streams():
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
+KNOWN_COMMANDS = {"install", "uninstall", "tick", "now", "tray", "report", "dashboard",
+                  "query", "export", "analyse", "history", "status", "doctor", "space",
+                  "migrate", "fixes", "relocate", "ask", "self-test"}
+
+
 def main(argv=None):
     _guard_std_streams()
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] not in KNOWN_COMMANDS and not argv[0].startswith("-"):
+        argv = ["ask"] + argv          # طلب بالعربي على طول، من غير كلمة أوامر
     cmd = argv[0] if argv else "tick"
     cfg = load_config()
     log = setup_logging()
@@ -3499,6 +3745,11 @@ def _dispatch(cmd, argv, cfg, log):
         return cmd_tick(cfg, log)
     if cmd == "now":
         return cmd_now(cfg, log)
+    if cmd == "ask":
+        if "--interactive" in argv:
+            return cmd_ask_loop(cfg, log)
+        rest = [a for a in argv[1:] if a != "--yes"]
+        return cmd_ask(cfg, log, " ".join(rest), assume_yes=("--yes" in argv[1:]))
     if cmd == "migrate":
         return cmd_migrate(cfg, log)
     if cmd == "space":
@@ -3537,7 +3788,7 @@ def _dispatch(cmd, argv, cfg, log):
     if cmd == "doctor":
         return cmd_doctor(cfg, log)
     print("Unknown command: %s" % cmd)
-    print("Commands: install | uninstall | tick | now | tray | report | status | space | migrate | fixes | relocate | self-test | doctor")
+    print("Commands: install | uninstall | tick | now | tray | report | status | space | migrate | fixes | relocate | ask | self-test | doctor")
     return 2
 
 
