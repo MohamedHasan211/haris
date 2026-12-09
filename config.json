@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "safety": {
+    "dry_run": true,
+    "never_delete": true,
+    "allowed_cleanup": ["temp"],
+    "temp_older_than_days": 7,
+    "power_actions_enabled": false,
+    "idle_minutes_before_sleep": 45,
+    "refuse_power_if_running": ["reelcut.py", "marsad.py", "ffmpeg", "python.exe", "pythonw.exe"]
+  },
+  "thresholds": {
+    "disk_free_warn_gb": 12.0,
+    "disk_free_critical_gb": 5.0,
+    "disk_drop_warn_gb": 3.0,
+    "disk_drop_warn_24h_gb": 8.0,
+    "ram_avail_warn_mb": 1500,
+    "ram_avail_critical_mb": 700,
+    "cpu_high_pct": 70,
+    "cpu_high_samples": 3,
+    "proc_count_warn": 320,
+    "battery_on_ac_hours": 20,
+    "temp_high_c": 80.0,
+    "folder_scan_budget_seconds": 8,
+    "folder_scan_budget_entries": 40000
+  },
+  "watch": {
+    "folders": [
+      "C:\\Users\\Fantastic\\Downloads",
+      "C:\\Users\\Fantastic\\Desktop",
+      "C:\\Users\\Fantastic\\Documents",
+      "C:\\Users\\Fantastic\\Videos",
+      "C:\\Users\\Fantastic\\Pictures",
+      "C:\\Users\\Fantastic\\AppData\\Local\\Temp"
+    ],
+    "drives": ["C:\\", "B:\\"]
+  },
+  "character": {"enabled": true}
+}
