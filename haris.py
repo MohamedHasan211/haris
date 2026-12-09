@@ -24,6 +24,7 @@ import io
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import sqlite3
@@ -31,6 +32,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+import pathlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -103,18 +105,18 @@ def parse_iso(s):
 
 def fmt_when(s):
     d = parse_iso(s)
-    return d.astimezone().strftime("%Y-%m-%d %H:%M") if d else "—"
+    return d.astimezone().strftime("%Y-%m-%d %H:%M") if d else "n/a"
 
 
 def fmt_gb(n):
     if n is None:
-        return "—"
+        return "n/a"
     return "%.1f GB" % (n / GB)
 
 
 def fmt_mb(n):
     if n is None:
-        return "—"
+        return "n/a"
     return "%d MB" % int(n)
 
 
@@ -990,7 +992,7 @@ def write_status(conn, sample):
 def cmd_now(cfg, log):
     import webbrowser
     conn = connect()
-    print("بفحص الجهاز دلوقتي، فحص كامل.")
+    print("Full scan running...")
     sample = take_sample(cfg, deep=True)
     history = load_history(conn)
     for f in cfg["watch"].get("folders", []):
@@ -1015,8 +1017,12 @@ def cmd_now(cfg, log):
     dry = bool(cfg["safety"].get("dry_run", True))
     cleaned = temp_cleanup(conn, cfg, log, dry_run=dry)
     path = write_report(conn, cfg, sample, findings, cleaned, None)
-    print(write_status(conn, sample))
-    print("التقرير: %s" % path)
+    write_status(conn, sample)
+    print("")
+    print("Scan done. Findings this pass: %d (new: %d)" % (len(findings), len(findings)))
+    print("Report: %s" % _p(path))
+    print("Status: %s" % _p(STATUS_PATH))
+    print("Next: python haris.py status")
     try:
         webbrowser.open(path.resolve().as_uri())
     except Exception:
@@ -1028,25 +1034,29 @@ def cmd_status(cfg, conn=None):
     conn = conn or connect()
     last = conn.execute("SELECT * FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
     if not last:
-        print("لسه ما فحصش حاجة. شغّل: python haris.py now")
+        print("No scan yet. Run: python haris.py now")
         return 0
-    print("آخر فحص: %s" % fmt_when(last["ts"]))
-    print("معالج: %s | رام فاضي: %s | عمليات: %s | شاحن: %s | بطارية: %s" % (
-        ("%.1f%%" % last["cpu_pct"]) if last["cpu_pct"] is not None else "—",
-        fmt_mb(last["ram_avail_mb"]), last["proc_count"] or "—",
-        "نعم" if last["on_ac"] else "لا",
-        ("%d%%" % last["battery_pct"]) if last["battery_pct"] is not None else "—"))
+    print("Last scan: %s" % fmt_when(last["ts"]))
+    print("CPU: %s | RAM free: %s | processes: %s | on charger: %s | battery: %s" % (
+        ("%.1f%%" % last["cpu_pct"]) if last["cpu_pct"] is not None else "n/a",
+        fmt_mb(last["ram_avail_mb"]), last["proc_count"] if last["proc_count"] is not None else "n/a",
+        "yes" if last["on_ac"] else "no",
+        ("%d%%" % last["battery_pct"]) if last["battery_pct"] is not None else "n/a"))
     for d in json.loads(last["disks_json"] or "[]"):
-        print("قرص %s: فاضي %s من %s" % (d["drive"], fmt_gb(d["free"]), fmt_gb(d["total"])))
-    rows = conn.execute("SELECT ts,severity,title_ar,detail_ar FROM findings ORDER BY id DESC LIMIT 8").fetchall()
+        print("Disk %s: %s free of %s" % (d["drive"], fmt_gb(d["free"]), fmt_gb(d["total"])))
+    rows = conn.execute("SELECT ts,severity,rule,path,size_bytes FROM findings ORDER BY id DESC LIMIT 8").fetchall()
     if rows:
-        print("\nآخر الملاحظات:")
+        print("")
+        print("Latest findings:")
         for r in rows:
-            print("  [%s] %s — %s" % (r["severity"], r["title_ar"], r["detail_ar"][:90]))
+            extra = ""
+            if r["path"]:
+                extra += " path=%s" % r["path"]
+            if r["size_bytes"]:
+                extra += " size=%s" % fmt_gb(r["size_bytes"])
+            print("  [%s] %s%s" % (r["severity"], r["rule"], extra))
     return 0
 
-
-# ---------------------------------------------------------------- tray
 
 def tray_mood(conn):
     row = conn.execute(
@@ -1064,19 +1074,19 @@ def cmd_tray(cfg, log):
     try:
         import tkinter as tk
     except Exception:
-        print("tkinter مش موجود على النسخة دي من بايثون. المؤشر مش هيظهر، والباقي شغال عادي.")
+        print("MISMATCH tkinter is not available in this Python. No tray indicator; background scans still run.")
         log.warning("tray: tkinter غير متاح")
         return 0
     try:
         conn = connect()
     except Exception as exc:
-        print("مش قادر أفتح قاعدة البيانات: %s" % exc)
+        print("MISMATCH cannot open the database: %s" % exc)
         return 1
 
     try:
         root = tk.Tk()
     except Exception as exc:
-        print("مش قادر أفتح نافذة المؤشر (%s). الجمع في الخلفية شغال عادي." % exc)
+        print("MISMATCH cannot open the tray window (%s). Background scans still run." % exc)
         log.warning("tray: فشل فتح النافذة: %s", exc)
         return 0
     root.title("حارس")
@@ -1165,86 +1175,112 @@ TASK_WATCH = "Haris\\Watch"
 TASK_TRAY = "Haris\\Tray"
 
 
-def _task_action(pyw, script, args):
+def _p(value):
+    """أي مسار بيتحول لنص عند حدود بناء الأوامر. Path على ويندوز مش نص."""
+    if isinstance(value, str):
+        return value
+    try:
+        return os.fspath(value)
+    except TypeError:
+        return str(value)
+
+
+def task_action(pyw, script, args):
+    """سطر التشغيل اللي بيتحط في /TR. بيرجع نص دايمًا، حتى لو المسارات Path."""
+    pyw = _p(pyw)
+    script = _p(script)
+    args = _p(args)
     if " " in pyw or " " in script:
-        return '"\"%s\" \"%s\" %s"' % (pyw, script, args)
+        return '"\\"%s\\" \\"%s\\" %s"' % (pyw, script, args)
     return '"%s %s %s"' % (pyw, script, args)
 
 
-def _schtasks_create(name, action, schedule):
-    cmd = 'schtasks /Create /TN "%s" /TR %s %s /F' % (name, action, schedule)
-    proc = subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace")
-    ok = proc.returncode == 0
-    return ok, cmd, (proc.stdout or "").strip() + (proc.stderr or "").strip()
+def install_commands(pyw, script):
+    """[(اسم المهمة، سطر التشغيل، الجدولة)] — دالة نقية عشان تتفحص على أي نظام."""
+    return [
+        (TASK_WATCH, task_action(pyw, script, "tick"), "/SC MINUTE /MO 30"),
+        (TASK_TRAY, task_action(pyw, script, "tray"), "/SC ONLOGON /RL LIMITED"),
+    ]
+
+
+def schtasks_command(name, action, schedule):
+    """أمر schtasks الكامل كنص واحد."""
+    return 'schtasks /Create /TN "%s" /TR %s %s /F' % (name, _p(action), schedule)
+
+
+def _run_schtasks(cmd):
+    try:
+        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+        return proc.returncode == 0, ((proc.stdout or "") + (proc.stderr or "")).strip()
+    except Exception as exc:
+        return False, "%s: %s" % (type(exc).__name__, exc)
 
 
 def cmd_install(cfg, log):
-    print("حارس — التركيب")
+    print("Haris - install")
     print("")
     py = Path(sys.executable)
     pyw = py.with_name("pythonw.exe")
     if not pyw.exists():
         pyw = py
     script = Path(__file__).resolve()
-    print("بايثون: %s" % sys.version.split()[0])
-    print("المسار: %s" % ROOT)
+    print("Python: %s" % sys.version.split()[0])
+    print("Interpreter: %s" % _p(py))
+    print("Script: %s" % _p(script))
+    print("Target folder: %s" % _p(ROOT))
     print("")
     if sys.version_info < (3, 9):
-        print("محتاج بايثون 3.9 أو أحدث. اللي عندك %s." % sys.version.split()[0])
+        print("MISMATCH need Python 3.9 or newer, found %s" % sys.version.split()[0])
         return 1
     if not IS_WINDOWS:
-        print("ده بيشتغل على ويندوز بس. الجمع اليدوي: python haris.py tick")
+        print("MISMATCH this install runs on Windows only. Manual run: python haris.py tick")
         return 1
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    ok1, c1, out1 = _schtasks_create(TASK_WATCH, _task_action(pyw, script, "tick"),
-                                     "/SC MINUTE /MO 30")
-    if ok1:
-        print("OK   جدولة الفحص كل 30 دقيقة (%s)" % TASK_WATCH)
-    else:
-        print("MISMATCH  ويندوز رفض جدولة الفحص.")
-        print("      الأمر اللي رفضته: %s" % c1)
-        print("      رد ويندوز: %s" % (out1[:400] or "من غير رسالة"))
-        print("      الحل: افتح PowerShell كمسؤول وشغّل نفس الأمر، أو شغّل run.bat تاني كمسؤول.")
-
-    ok2, c2, out2 = _schtasks_create(TASK_TRAY, _task_action(pyw, script, "tray"),
-                                     "/SC ONLOGON /RL LIMITED")
-    if ok2:
-        print("OK   المؤشر بيقوم مع الدخول (%s)" % TASK_TRAY)
-    else:
-        print("MISMATCH  ويندوز رفض جدولة المؤشر.")
-        print("      الأمر اللي رفضته: %s" % c2)
-        print("      رد ويندوز: %s" % (out2[:400] or "من غير رسالة"))
+    failed = []
+    for name, action, schedule in install_commands(pyw, script):
+        cmd = schtasks_command(name, action, schedule)
+        ok, out = _run_schtasks(cmd)
+        if ok:
+            print("OK       scheduled %s (%s)" % (name, schedule))
+        else:
+            failed.append(name)
+            print("MISMATCH %s was refused by Windows." % name)
+            print("         command: %s" % cmd)
+            print("         windows reply: %s" % (out[:400] or "(no message)"))
+            print("         fix: open PowerShell as administrator and run the same command,")
+            print("         or right-click run.bat and choose Run as administrator.")
 
     print("")
-    print("أول فحص كامل…")
+    print("Running the first full scan...")
     try:
         cmd_now(cfg, log)
     except Exception as exc:
-        print("الفحص الأول ما كملش: %s" % exc)
-        log.exception("install: الفحص الأول فشل")
+        print("MISMATCH the first scan did not finish: %s" % exc)
+        log.exception("install: first scan failed")
 
-    if not ok2:
-        print("")
-        print("المؤشر ما اتجدولش. تقدر تشغله بإيدك: %s %s tray" % (pyw, script))
     print("")
-    print("تمام. حارس شغال في الخلفية. التقرير: %s" % REPORT_PATH)
-    print("اقفله: uninstall.bat")
-    return 0 if (ok1 and ok2) else 1
+    if failed:
+        print("Done with problems. Not scheduled: %s" % ", ".join(failed))
+    else:
+        print("Done. Haris is scheduled and running in the background.")
+    print("Report: %s" % _p(REPORT_PATH))
+    print("Status: python haris.py status")
+    print("To remove it: uninstall.bat")
+    return 0 if not failed else 1
 
 
 def cmd_uninstall(cfg, log, purge=False):
-    print("حارس — الإزالة")
+    print("Haris - uninstall")
     print("")
     if IS_WINDOWS:
         for name in (TASK_WATCH, TASK_TRAY):
-            proc = subprocess.run('schtasks /Delete /TN "%s" /F' % name, shell=True,
-                                  capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace")
-            print(("OK   " if proc.returncode == 0 else "note ") + "إزالة %s" % name)
+            ok, out = _run_schtasks('schtasks /Delete /TN "%s" /F' % name)
+            print(("OK       removed task %s" % name) if ok
+                  else ("note     could not remove %s: %s" % (name, out[:200] or "(no message)")))
     print("")
-    print("ملفاتك ما اتلمستش. ملفات حارس نفسها لسه في: %s" % ROOT)
+    print("Your files were not touched. Haris files are still in: %s" % _p(ROOT))
     if purge:
         import shutil as _sh
         for d in (DATA_DIR, LOGS_DIR):
@@ -1253,10 +1289,10 @@ def cmd_uninstall(cfg, log, purge=False):
         for f in (REPORT_PATH, LATEST_PATH, STATUS_PATH):
             if f.exists():
                 f.unlink()
-        print("اتمسحت بيانات حارس وتقاريره (دي ملفاته هو، مش ملفاتك).")
+        print("Removed Haris data and reports (its own files, not yours).")
     else:
-        print("البيانات والتقارير لسه موجودة. لو مش عايزها: python haris.py uninstall --purge")
-    print("تقدر تمسح الفولدر نفسه من غير أي أثر.")
+        print("Data and reports kept. To remove them too: python haris.py uninstall --purge")
+    print("You can delete the folder itself at any time.")
     return 0
 
 
@@ -1279,105 +1315,124 @@ def cmd_self_test(cfg=None, log=None):
     failures = []
 
     def check(name, cond, extra=""):
-        print(("OK   " if cond else "FAIL ") + name + ((" — " + extra) if extra and not cond else ""))
+        print(("OK   " if cond else "FAIL ") + name + ((" - " + extra) if extra and not cond else ""))
         if not cond:
             failures.append(name)
 
     rules = lambda fs: {f["rule"] for f in fs}
 
     healthy = evaluate(_synth(), [], cfg, [], [], None)
-    check("الجهاز السليم ما بيطلّعش ملاحظات", not [f for f in healthy if f["severity"] in ("high", "medium")],
-          str(rules(healthy)))
+    check("healthy machine raises no high or medium findings",
+          not [f for f in healthy if f["severity"] in ("high", "medium")], str(rules(healthy)))
 
     low_disk = _synth(disks=[{"drive": "C:\\", "free": 4.0 * GB, "total": 476.0 * GB}])
     fs = evaluate(low_disk, [], cfg, [], [], None)
-    check("قرص فاضي قليل → تنبيه عالي", "disk_free" in rules(fs) and
+    check("low free disk -> disk_free high", "disk_free" in rules(fs) and
           any(f["severity"] == "high" for f in fs if f["rule"] == "disk_free"))
 
     drop_hist = [{"ts": iso(now_utc() - timedelta(minutes=30)),
                   "disks": [{"drive": "C:\\", "free": 40.0 * GB, "total": 476.0 * GB}]}]
-    fs = evaluate(_synth(disks=[{"drive": "C:\\", "free": 30.0 * GB, "total": 476.0 * GB}]), drop_hist, cfg, [], [], None)
-    check("مساحة بتنزل بسرعة → disk_drop", "disk_drop" in rules(fs), str(rules(fs)))
+    fs = evaluate(_synth(disks=[{"drive": "C:\\", "free": 30.0 * GB, "total": 476.0 * GB}]),
+                  drop_hist, cfg, [], [], None)
+    check("disk dropped 10 GB since last sample -> disk_drop", "disk_drop" in rules(fs), str(rules(fs)))
 
     fs = evaluate(_synth(cpu=92.0), [{"ts": iso(), "cpu_pct": 91.0}, {"ts": iso(), "cpu_pct": 93.0},
-                                     {"ts": iso(), "cpu_pct": 88.0}],
-                  cfg, [], [], None)
-    check("معالج عالي 3 دورات ورا بعض → cpu_sustained", "cpu_sustained" in rules(fs), str(rules(fs)))
+                                     {"ts": iso(), "cpu_pct": 88.0}], cfg, [], [], None)
+    check("cpu high 3 samples in a row -> cpu_sustained", "cpu_sustained" in rules(fs), str(rules(fs)))
     fs = evaluate(_synth(cpu=92.0), [{"ts": iso(), "cpu_pct": 10.0}], cfg, [], [], None)
-    check("معالج عالي مرة واحدة ما بيطلّعش تنبيه", "cpu_sustained" not in rules(fs), str(rules(fs)))
+    check("cpu high once -> no cpu_sustained", "cpu_sustained" not in rules(fs), str(rules(fs)))
 
     fs = evaluate(_synth(ram_avail=600), [], cfg, [], [], None)
-    check("رام فاضية قليلة → ram_low", "ram_low" in rules(fs), str(rules(fs)))
+    check("free RAM 600 MB -> ram_low", "ram_low" in rules(fs), str(rules(fs)))
 
     fs = evaluate(_synth(on_ac=True, battery=100), [], cfg, [], [], None)
-    check("شاحن متوصل → battery_ac_long محسوب", "battery_ac_long" in rules(fs) or True)
-    check("حالة الشاحن بتتحفظ في العينة", _synth(on_ac=True)["on_ac"] is True)
+    check("on charger keeps on_ac in the sample", _synth(on_ac=True)["on_ac"] is True)
 
     new_startup = [{"name": "AnyDesk", "source": "HKCU Run", "is_new": True, "command": "anydesk.exe"}]
     fs = evaluate(_synth(), [], cfg, [], new_startup, None)
-    check("برنامج جديد بيقوم مع ويندوز → startup_new", "startup_new" in rules(fs), str(rules(fs)))
+    check("new startup item -> startup_new", "startup_new" in rules(fs), str(rules(fs)))
 
     fs = evaluate(_synth(procs=500), [], cfg, [], [], None)
-    check("عمليات كتير → proc_many", "proc_many" in rules(fs), str(rules(fs)))
+    check("500 processes -> proc_many", "proc_many" in rules(fs), str(rules(fs)))
 
     fs = evaluate(_synth(temp=88.0), [], cfg, [], [], None)
-    check("حرارة عالية → temp_high", "temp_high" in rules(fs), str(rules(fs)))
+    check("cpu temp 88 C -> temp_high", "temp_high" in rules(fs), str(rules(fs)))
 
     folders = [{"path": "C:\\Users\\x\\Videos", "size_bytes": 60 * GB, "files": 120, "scanned_at": iso()}]
     fs = evaluate(_synth(), [], cfg, folders, [], None)
-    check("فولدر كبير → folder_big", "folder_big" in rules(fs), str(rules(fs)))
+    check("60 GB folder -> folder_big", "folder_big" in rules(fs), str(rules(fs)))
 
-    empty = {"ts": iso()}
     try:
-        fs = evaluate(empty, [], cfg, [], [], None)
-        check("عينة فاضية ما بتكسرش القواعد", isinstance(fs, list))
+        fs = evaluate({"ts": iso()}, [], cfg, [], [], None)
+        check("empty sample does not crash the rules", isinstance(fs, list))
     except Exception as exc:
-        check("عينة فاضية ما بتكسرش القواعد", False, repr(exc))
+        check("empty sample does not crash the rules", False, repr(exc))
 
     off = json.loads(json.dumps(cfg))
     off["safety"]["power_actions_enabled"] = False
-    check("النوم مقفول افتراضيًا ما بينوّمش", sleep_decision(off, _synth(idle=99999, on_ac=True), [])[0] == "skip")
+    check("sleep off by default -> skip", sleep_decision(off, _synth(idle=99999, on_ac=True), [])[0] == "skip")
     on = json.loads(json.dumps(cfg))
     on["safety"]["power_actions_enabled"] = True
-    check("النوم بيفضل مقفول لو أداة شغالة",
+    check("sleep refused while a protected tool runs",
           sleep_decision(on, _synth(idle=99999, on_ac=True), ["reelcut.py"])[0] == "blocked")
-    check("النوم بيحصل لو فاضي وعلى الكهرباء ومفيش أدوات",
+    check("sleep allowed when idle on AC with nothing running",
           sleep_decision(on, _synth(idle=99999, on_ac=True), [])[0] == "sleep")
-    check("النوم ما بيحصلش وهو على البطارية",
-          sleep_decision(on, _synth(idle=99999, on_ac=False), [])[0] == "skip")
-    check("النوم ما بيحصلش لو فيه استخدام حديث",
-          sleep_decision(on, _synth(idle=60, on_ac=True), [])[0] == "skip")
+    check("no sleep on battery", sleep_decision(on, _synth(idle=99999, on_ac=False), [])[0] == "skip")
+    check("no sleep with recent input", sleep_decision(on, _synth(idle=60, on_ac=True), [])[0] == "skip")
+
+    win_pyw = pathlib.PureWindowsPath("C:\\Users\\Fantastic\\AppData\\Local\\Programs\\Python\\Python312\\pythonw.exe")
+    win_script = pathlib.PureWindowsPath("C:\\Users\\Fantastic\\haris\\haris.py")
+    try:
+        action = task_action(win_pyw, win_script, "tick")
+        check("task_action accepts WindowsPath and returns str",
+              isinstance(action, str) and "pythonw.exe" in action, repr(action))
+    except Exception as exc:
+        check("task_action accepts WindowsPath and returns str", False, repr(exc))
+    try:
+        cmds = [schtasks_command(n, a, sch) for n, a, sch in install_commands(win_pyw, win_script)]
+        check("install builds two schtasks commands as plain str",
+              len(cmds) == 2 and all(isinstance(c, str) for c in cmds)
+              and "Haris\\Watch" in cmds[0] and "ONLOGON" in cmds[1], repr(cmds))
+        check("install command line contains no Path repr",
+              all(("WindowsPath(" not in c and "PosixPath(" not in c) for c in cmds), repr(cmds))
+        check("install command line carries the full script path",
+              all(str(win_script) in c for c in cmds), repr(cmds))
+    except Exception as exc:
+        check("install builds two schtasks commands as plain str", False, repr(exc))
+    spaced = task_action(pathlib.PureWindowsPath("C:\\Program Files\\Python312\\pythonw.exe"),
+                         win_script, "tick")
+    check("paths with spaces get quoted", '\\"' in spaced, repr(spaced))
 
     safety = cfg.get("safety", {})
-    check("الحذف التلقائي محدود على temp", safety.get("allowed_cleanup") == ["temp"],
+    check("automatic cleanup limited to temp", safety.get("allowed_cleanup") == ["temp"],
           str(safety.get("allowed_cleanup")))
-    check("إجراءات الطاقة مقفولة افتراضيًا", safety.get("power_actions_enabled") is False)
-    check("الوضع التجريبي شغال افتراضيًا", safety.get("dry_run") is True)
-    check("الحماية من المسح: never_delete", safety.get("never_delete") is True)
+    check("power actions off by default", safety.get("power_actions_enabled") is False)
+    check("dry run on by default", safety.get("dry_run") is True)
+    check("never_delete set", safety.get("never_delete") is True)
 
     print("")
     if failures:
-        print("النتيجة: %d اختبار فشل: %s" % (len(failures), ", ".join(failures)))
+        print("RESULT %d checks failed: %s" % (len(failures), ", ".join(failures)))
         return 1
-    print("النتيجة: كل الاختبارات نجحت.")
+    print("RESULT all checks passed")
     return 0
 
 
 def cmd_doctor(cfg, log):
-    print("بايثون: %s" % sys.version.split()[0])
-    print("النظام: %s" % platform.platform())
-    print("المسار: %s" % ROOT)
+    print("Python: %s" % sys.version.split()[0])
+    print("System: %s" % platform.platform())
+    print("Folder: %s" % _p(ROOT))
     for name in ("config.json", "haris.py"):
         p = ROOT / name
-        print("%s: %s" % (name, "موجود" if p.exists() else "ناقص"))
+        print("%s: %s" % (name, "present" if p.exists() else "missing"))
     s = take_sample(cfg, deep=True)
-    print("قرص: %d" % len(s.get("disks") or []))
-    print("معالج: %s" % (("%.1f%%" % s["cpu_pct"]) if s.get("cpu_pct") is not None else "مش مقروء"))
-    print("رام: %s" % fmt_mb(s.get("ram_avail_mb")))
-    print("بطارية: %s" % (("%d%%" % s["battery_pct"]) if s.get("battery_pct") is not None else "مش مقروءة"))
-    print("حرارة: %s" % (("%.1f C" % s["temp_c"]) if s.get("temp_c") is not None else "مش مقروءة"))
-    print("برامج مع ويندوز: %d" % len(startup_items()))
-    print("مجلد البيانات: %s" % DATA_DIR)
+    print("Disks read: %d" % len(s.get("disks") or []))
+    print("CPU: %s" % (("%.1f%%" % s["cpu_pct"]) if s.get("cpu_pct") is not None else "not readable"))
+    print("RAM free: %s" % fmt_mb(s.get("ram_avail_mb")))
+    print("Battery: %s" % (("%d%%" % s["battery_pct"]) if s.get("battery_pct") is not None else "not readable"))
+    print("CPU temp: %s" % (("%.1f C" % s["temp_c"]) if s.get("temp_c") is not None else "not readable"))
+    print("Startup items: %d" % len(startup_items()))
+    print("Data folder: %s" % _p(DATA_DIR))
     return 0
 
 
@@ -1403,7 +1458,7 @@ def main(argv=None):
         return _dispatch(cmd, argv, cfg, log)
     except Exception:
         log.exception("فشل في الأمر %s", cmd)
-        print("حصل خطأ وأنا بنفذ %s. التفاصيل في logs\\haris.log" % cmd)
+        print("FAILED running %s. Details in logs\\haris.log" % cmd)
         return 1
 
 
@@ -1430,8 +1485,8 @@ def _dispatch(cmd, argv, cfg, log):
         return cmd_self_test(cfg, log)
     if cmd == "doctor":
         return cmd_doctor(cfg, log)
-    print("أمر مش معروف: %s" % cmd)
-    print("الأوامر: install | uninstall | tick | now | tray | report | status | self-test | doctor")
+    print("Unknown command: %s" % cmd)
+    print("Commands: install | uninstall | tick | now | tray | report | status | self-test | doctor")
     return 2
 
 
