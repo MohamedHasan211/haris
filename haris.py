@@ -2746,6 +2746,17 @@ def classify_request(text):
     return best[1], best[3]
 
 
+UPDATE_FILES = ("haris.py", "ask.bat", "haris.bat", "space.bat", "README.md")
+
+
+def update_line():
+    """سطر التحديث: بينسخ كل ملفات الأداة — عشان مايفضلش ملف قديم زي ask.bat."""
+    files = ",".join('"$env:TEMP/h6/%s"' % name for name in UPDATE_FILES)
+    dest = '"%s/"' % str(ROOT).replace("\\", "/")
+    return ("git clone --depth 1 https://github.com/MohamedHasan211/haris $env:TEMP/h6; "
+            "Copy-Item %s %s -Force" % (files, dest))
+
+
 def _ask_help_ar():
     lines = ["مش فاهم الطلب ده، ومش هخمن في حاجة بتتمسح.", "أقدر أعمل الحاجات دي:"]
     for _name, _keys, _kind, desc in ASK_INTENTS:
@@ -2859,9 +2870,8 @@ def _ask_safe(intent, cfg, log, conn):
         print(_startup_list_ar(conn))
         return 0
     if intent == "update":
-        print("سطر واحد يجيب آخر نسخة:")
-        print('git clone --depth 1 https://github.com/MohamedHasan211/haris $env:TEMP\h6; '
-              'Copy-Item "$env:TEMP\h6\haris.py" "$env:USERPROFILE\haris\haris.py" -Force')
+        print("سطر واحد يجيب آخر نسخة (وبينسخ كل ملفات الأداة، مش haris.py بس):")
+        print(update_line())
         return 0
     if intent == "doctor":
         return cmd_doctor(cfg, log)
@@ -3560,6 +3570,23 @@ def cmd_self_test(cfg=None, log=None):
         _sh2.rmtree(base, ignore_errors=True)
     except Exception as exc:
         check("space job", False, repr(exc))
+
+    # الملف نفسه لازم يترجم من غير أي تحذير — ده اللي كان بيطلع في الكونسول
+    try:
+        import tempfile as _tf3
+        out_pyc = os.path.join(_tf3.mkdtemp(), "h.pyc")
+        proc = subprocess.run([sys.executable, "-W", "error::SyntaxWarning", "-c",
+                               "import py_compile,sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)",
+                               _p(Path(__file__).resolve()), out_pyc],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        check("the file compiles with zero SyntaxWarning", proc.returncode == 0,
+              ((proc.stdout or "") + (proc.stderr or "")).strip()[:200])
+    except Exception as exc:
+        check("the file compiles with zero SyntaxWarning", False, repr(exc))
+    check("the update line copies every tool file, not just haris.py",
+          all(name in update_line() for name in UPDATE_FILES), update_line()[:120])
+    check("the update line copies into the folder the tool actually runs from",
+          str(ROOT).replace("\\", "/") in update_line(), update_line()[-60:])
 
     # الطلبات بالعربي: بيفهم اللي يعرفه، ومابيخمنش في اللي ميعرفهوش
     for text, want in (("فضي مساحة", "space"), ("فضّي المساحة", "space"), ("نضّف الجهاز", "space"),
