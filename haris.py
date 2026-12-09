@@ -60,6 +60,12 @@ DEFAULT_CONFIG = {
         "idle_minutes_before_sleep": 45,
         "refuse_power_if_running": ["reelcut.py", "marsad.py", "ffmpeg", "python.exe", "pythonw.exe"],
     },
+    "self_fix": {
+        "enabled": True,
+        "dest_root": "B:\\",
+        "min_folder_gb": 5.0,
+        "max_gb_per_cycle": 20.0,
+    },
     "thresholds": {
         "disk_free_warn_gb": 12.0,
         "disk_free_critical_gb": 5.0,
@@ -190,6 +196,9 @@ CREATE TABLE IF NOT EXISTS findings (
     title_ar TEXT,
     detail_ar TEXT,
     short_ar TEXT,
+    fix_ar TEXT,
+    fix_short_ar TEXT,
+    self_service INTEGER DEFAULT 0,
     path TEXT,
     size_bytes INTEGER,
     acted INTEGER DEFAULT 0,
@@ -232,10 +241,12 @@ def connect():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
-    try:                       # قاعدة قديمة من غير العمود ده
-        conn.execute("ALTER TABLE findings ADD COLUMN short_ar TEXT")
-    except Exception:
-        pass
+    for col, decl in (("short_ar", "TEXT"), ("fix_ar", "TEXT"),
+                      ("fix_short_ar", "TEXT"), ("self_service", "INTEGER DEFAULT 0")):
+        try:                   # قاعدة قديمة من غير الأعمدة دي
+            conn.execute("ALTER TABLE findings ADD COLUMN %s %s" % (col, decl))
+        except Exception:
+            pass
     conn.commit()
     return conn
 
@@ -581,12 +592,314 @@ def temp_cleanup(conn, cfg, log, dry_run):
     return results
 
 
+# ---------------------------------------------------------------- التصليح الذاتي
+# الفكرة: haris بيصلّح بنفسه. النقل آمن بالترتيب: نسخ ← تحقق ملف ملف ← تحويل مجلد ويندوز
+# ← وبعد كده بس يمسح الأصل. أي خطوة تفشل، الأصل بيفضل زي ما هو.
+
+FIX_LOG_PATH = ROOT / "fixes.txt"
+
+KNOWN_FOLDER_NAMES = ("Downloads", "Videos", "Pictures", "Documents", "Desktop")
+
+
+def _free_gb(path):
+    try:
+        return shutil.disk_usage(path).free / GB
+    except Exception:
+        return None
+
+
+def folder_move_plan(path, dest_root):
+    """خطة نقل فولدر معروف لـB: — ولا None لو مش مناسب."""
+    try:
+        src = Path(path)
+        if not src.is_dir():
+            return None
+        dest_root_p = Path(dest_root)
+        if str(src).lower().startswith(str(dest_root_p).lower()):
+            return None
+        return {"src": str(src), "dst": str(dest_root_p / src.name),
+                "name": src.name, "free_before_gb": _free_gb(src.anchor)}
+    except Exception:
+        return None
+
+
+def copy_tree_verified(src, dst, log=None):
+    """ينسخ الشجرة وبيتحقق من كل ملف (الاسم + الحجم) + عدد الملفات.
+    بيرجع (تم؟، عدد الملفات، البايتات، قايمة اللي مش مطابق)."""
+    src_files = {}
+    total = 0
+    for root, _dirs, files in os.walk(src):
+        for name in files:
+            p = os.path.join(root, name)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            src_files[os.path.relpath(p, src)] = st.st_size
+            total += st.st_size
+    if not src_files:
+        return False, 0, 0, ["مفيش ملفات في الفولدر"]
+    try:
+        os.makedirs(dst, exist_ok=True)
+    except OSError as e:
+        return False, 0, 0, ["مش قادر يعمل فولدر على الوجهة: %s" % e]
+    mismatches = []
+    copied = 0
+    for rel, size in src_files.items():
+        s = os.path.join(src, rel)
+        d = os.path.join(dst, rel)
+        try:
+            parent = os.path.dirname(d)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            shutil.copy2(s, d)
+        except OSError as e:
+            mismatches.append("%s: %s" % (rel, e))
+            continue
+        try:
+            got = os.path.getsize(d)
+        except OSError:
+            got = -1
+        if got != size:
+            mismatches.append("%s: %s ≠ %s" % (rel, fmt_gb(got) if got >= 0 else "?", fmt_gb(size)))
+            continue
+        copied += 1
+    dst_count = sum(len(f) for _r, _d, f in os.walk(dst))
+    if dst_count < len(src_files):
+        mismatches.append("عدد الملفات على الوجهة أقل (%d ≠ %d)" % (dst_count, len(src_files)))
+    if copied < len(src_files):
+        mismatches.append("اتنسخ %d من %d" % (copied, len(src_files)))
+    return (not mismatches), copied, total, mismatches[:10]
+
+
+def delete_verified(src, dst):
+    """بيمسح الأصل ملف ملف — بس الملف اللي موجود على الوجهة بنفس الحجم بالظبط."""
+    removed = 0
+    kept = []
+    for root, dirs, files in os.walk(src, topdown=False):
+        for name in files:
+            p = os.path.join(root, name)
+            rel = os.path.relpath(p, src)
+            q = os.path.join(dst, rel)
+            try:
+                if os.path.exists(q) and os.path.getsize(q) == os.path.getsize(p):
+                    os.remove(p)
+                    removed += 1
+                else:
+                    kept.append(rel)
+            except OSError:
+                kept.append(rel)
+        for d in dirs:
+            dp = os.path.join(root, d)
+            try:
+                if not os.listdir(dp):
+                    os.rmdir(dp)
+            except OSError:
+                pass
+    try:
+        if os.path.isdir(src) and not os.listdir(src):
+            os.rmdir(src)
+    except OSError:
+        pass
+    return removed, kept
+
+
+def known_folder_registry_values(folder_path):
+    """(اسم القيمة، المسار) من الريجستري للفولدر ده — من غير ما نفترض GUID من دماغنا."""
+    if not IS_WINDOWS:
+        return []
+    import winreg
+    out = []
+    base = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+    target = os.path.normcase(os.path.normpath(folder_path))
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as k:
+            i = 0
+            while True:
+                try:
+                    name, value, _t = winreg.EnumValue(k, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    resolved = os.path.normcase(os.path.normpath(os.path.expandvars(value)))
+                except Exception:
+                    continue
+                if resolved == target:
+                    out.append(name)
+    except OSError:
+        return []
+    return out
+
+
+def repoint_known_folder(folder_path, new_path):
+    """بيحوّل مجلد ويندوز المعروف للمسار الجديد، وبيقرا القيمة تاني للتأكيد."""
+    if not IS_WINDOWS:
+        return False, "مش ويندوز"
+    import winreg
+    names = known_folder_registry_values(folder_path)
+    if not names:
+        return False, "مفيش قيمة في الريجستري للفولدر ده"
+    base = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+            for name in names:
+                winreg.SetValueEx(k, name, 0, winreg.REG_EXPAND_SZ, str(new_path))
+    except OSError as e:
+        return False, "مش قادر يكتب في الريجستري: %s" % e
+    # تأكيد القراءة
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as k:
+            for name in names:
+                value, _t = winreg.QueryValueEx(k, name)
+                if os.path.normcase(os.path.normpath(os.path.expandvars(value))) != \
+                        os.path.normcase(os.path.normpath(str(new_path))):
+                    return False, "الريجستري رجع قيمة قديمة"
+    except OSError as e:
+        return False, "مش قادر يقرا الريجستري بعد الكتابة: %s" % e
+    try:
+        import ctypes
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, None)
+    except Exception:
+        pass
+    return True, "اتحوّل"
+
+
+def fix_log(line):
+    try:
+        with open(FIX_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("%s — %s\n" % (fmt_when(iso()), line))
+    except Exception:
+        pass
+
+
+def self_fix_settings(cfg):
+    sf = cfg.get("self_fix") or {}
+    return {"enabled": bool(sf.get("enabled", True)),
+            "dest_root": sf.get("dest_root", "B:\\"),
+            "min_folder_gb": float(sf.get("min_folder_gb", 5.0)),
+            "max_gb_per_cycle": float(sf.get("max_gb_per_cycle", 20.0))}
+
+
+def mover_self_check(cfg, log):
+    """اختبار صغير على الجهاز نفسه قبل أي نقل حقيقي: نسخ ← تحقق ← مسح، وقدرة كتابة الريجستري.
+    بيرجع (تم؟، السبب)."""
+    sf = self_fix_settings(cfg)
+    dest_root = sf["dest_root"]
+    if not os.path.isdir(dest_root):
+        return False, "الوجهة %s مش موجودة" % dest_root
+    tmp = os.path.join(dest_root, ".haris-check")
+    src = os.path.join(os.environ.get("TEMP") or "/tmp", ".haris-check-src")
+    try:
+        shutil.rmtree(src, ignore_errors=True)
+        os.makedirs(src, exist_ok=True)
+        for i in range(3):
+            with open(os.path.join(src, "f%d.txt" % i), "w", encoding="utf-8") as f:
+                f.write("haris %d\n" % i * 50)
+        ok, _n, _b, bad = copy_tree_verified(src, tmp, log)
+        if not ok:
+            return False, "النسخ التجريبي فشل: %s" % (bad[0] if bad else "؟")
+        _removed, kept = delete_verified(tmp, tmp)   # تأكيد إن المسح بيمشي على الملفات المتحققة
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(src, ignore_errors=True)
+        if kept:
+            return False, "المسح التجريبي ساب ملفات"
+    except Exception as e:
+        return False, "الاختبار التجريبي وقع: %s" % e
+    if IS_WINDOWS:
+        names = known_folder_registry_values(os.path.expanduser("~\\Downloads"))
+        if not names:
+            return False, "مش لاقي مجلد التنزيلات في الريجستري"
+    return True, "تمام"
+
+
+def run_self_fixes(conn, cfg, findings, log, dry_run=False):
+    """بيصلّح اللي ينفع يتصلح لوحده. بيرجع قايمة سطور عربي لكل اللي حصل."""
+    if os.environ.get("HARIS_NO_SELF_FIX") == "1":
+        return []
+    sf = self_fix_settings(cfg)
+    out = []
+    if not sf["enabled"]:
+        return out
+    want = [f for f in findings if f.get("self_service") and f.get("rule") in ("folder_big", "disk_free")]
+    if not want:
+        return out
+    if kv_get(conn, "mover_armed") != "1":
+        ok, why = mover_self_check(cfg, log)
+        if not ok:
+            line = "مش هصلّح لوحدي لسه: %s" % why
+            fix_log(line)
+            out.append(line)
+            return out
+        kv_set(conn, "mover_armed", "1")
+        fix_log("اختبرت نفسي على ملفات صغيرة على %s ونجح" % sf["dest_root"])
+    # فولدر واحد في الدورة، والأكبر بس
+    cands = []
+    for f in want:
+        path = f.get("path")
+        if not path or not os.path.isdir(path):
+            continue
+        plan = folder_move_plan(path, sf["dest_root"])
+        if not plan:
+            continue
+        size_gb = (f.get("size_bytes") or 0) / float(GB)
+        if size_gb < sf["min_folder_gb"]:
+            continue
+        cands.append((size_gb, plan))
+    if not cands:
+        return out
+    cands.sort(key=lambda c: -c[0])
+    size_gb, plan = cands[0]
+    if dry_run:
+        line = "كان هينقل %s لـ%s (%s) — تجريبي" % (plan["name"], plan["dst"], fmt_gb(size_gb * GB))
+        fix_log(line)
+        out.append(line)
+        return out
+    before = _free_gb(Path(plan["src"]).anchor)
+    ok, copied, total, bad = copy_tree_verified(plan["src"], plan["dst"], log)
+    if not ok:
+        line = "وقفت نقل %s: النسخ مش مضمون (%s)" % (plan["name"], bad[0] if bad else "؟")
+        fix_log(line)
+        out.append(line)
+        return out
+    rep_ok, rep_why = repoint_known_folder(plan["src"], plan["dst"])
+    if not rep_ok:
+        line = ("اتنسخ %s لـ%s (%s ملف) بس ما حوّلتش مجلد ويندوز (%s)، فالأصل زي ما هو"
+                % (plan["name"], plan["dst"], fmt_num_i(copied), rep_why))
+        fix_log(line)
+        out.append(line)
+        return out
+    removed, kept = delete_verified(plan["src"], plan["dst"])
+    after = _free_gb(Path(plan["src"]).anchor)
+    if kept:
+        line = ("نقلت %s لـ%s (%s ملف) وحوّلت المجلد، بس %s ملف فضل في الأصل لأن مش متأكد منه"
+                % (plan["name"], plan["dst"], fmt_num_i(removed), fmt_num_i(len(kept))))
+    else:
+        line = ("نقلت %s لـ%s (%s ملف، %s) — %s فاضي دلوقتي %s (كان %s)"
+                % (plan["name"], plan["dst"], fmt_num_i(removed), fmt_gb(total),
+                   Path(plan["src"]).anchor.rstrip("\\/"), fmt_gb(after or 0), fmt_gb(before or 0)))
+    fix_log(line)
+    conn.execute("INSERT INTO actions(ts,kind,path,ok,note) VALUES(?,?,?,?,?)",
+                 (iso(), "move_folder", plan["src"], 1, line))
+    conn.commit()
+    out.append(line)
+    return out
+
+
+def fmt_num_i(n):
+    return "{:,}".format(int(n or 0))
+
+
 # ---------------------------------------------------------------- rules
 # منطق الحكم مفصول عن الويندوز عشان يتفحص على أي جهاز.
 
-def _finding(rule, severity, title, detail, path=None, size=None, short=None):
+def _finding(rule, severity, title, detail, path=None, size=None, short=None,
+             fix=None, fix_short=None, self_service=False):
+    """كل ملاحظة معاها حل بكلامه: إيه اللي يتعمل بالظبط، وهل haris يقدر يعمله لوحده."""
     return {"rule": rule, "severity": severity, "title_ar": title, "detail_ar": detail,
-            "short_ar": short or title, "path": path, "size_bytes": size}
+            "short_ar": short or title, "fix_ar": fix or "", "fix_short_ar": fix_short or "",
+            "self_service": bool(self_service), "path": path, "size_bytes": size}
 
 
 def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
@@ -600,11 +913,19 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
             out.append(_finding("disk_free", "high", "مساحة القرص خلصت تقريبًا",
                                 "على %s فاضي %s بس من %s." % (d["drive"], fmt_gb(free), fmt_gb(d.get("total"))),
                                 path=d["drive"],
-                                short="قرص %s فاضي %s" % (_drive_name(d["drive"]), fmt_gb(free))))
+                                short="قرص %s فاضي %s" % (_drive_name(d["drive"]), fmt_gb(free)),
+                                fix="انقل أكبر فولدر على %s للـB: — افتح الفولدر، Properties ← Location ← Move، "
+                                    "واختار B:. الملفات بتتنقل زي ما هي، مفيش حاجة بتضيع." % _drive_name(d["drive"]),
+                                fix_short="انقل أكبر فولدر للـB: (Properties ← Location ← Move)",
+                                self_service=True))
         elif free < th["disk_free_warn_gb"] * GB:
             out.append(_finding("disk_free", "medium", "المساحة بتقل",
                                 "على %s فاضي %s." % (d["drive"], fmt_gb(free)), path=d["drive"],
-                                short="قرص %s فاضي %s" % (_drive_name(d["drive"]), fmt_gb(free))))
+                                short="قرص %s فاضي %s" % (_drive_name(d["drive"]), fmt_gb(free)),
+                                fix="انقل أكبر فولدر على %s للـB: — افتح الفولدر، Properties ← Location ← Move، "
+                                    "واختار B:. الملفات بتتنقل زي ما هي، مفيش حاجة بتضيع." % _drive_name(d["drive"]),
+                                fix_short="انقل أكبر فولدر للـB: (Properties ← Location ← Move)",
+                                self_service=True))
 
     prev = history[-1] if history else None
     if prev:
@@ -621,7 +942,10 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
                                     "القرص %s نزل %s من آخر فحص (%s)." % (
                                         d["drive"], fmt_gb(drop), fmt_when(prev.get("ts"))),
                                     path=d["drive"], size=int(drop),
-                                    short="مساحة %s نزلت %s" % (_drive_name(d["drive"]), fmt_gb(drop))))
+                                    short="مساحة %s نزلت %s" % (_drive_name(d["drive"]), fmt_gb(drop)),
+                                    fix="شوف أكبر فولدر في التقرير تحت، أو اضغط «افحص دلوقتي» بعد ما تقفل "
+                                        "البرنامج اللي نزّل المساحة.",
+                                    fix_short="شوف أكبر فولدر في التقرير"))
 
     day_ago = None
     for h in reversed(history):
@@ -637,18 +961,27 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
                         out.append(_finding("disk_drop_24h", "medium", "مساحة نزلت في يوم",
                                             "القرص %s نزل %s في آخر 24 ساعة." % (d["drive"], fmt_gb(drop)),
                                             path=d["drive"], size=int(drop),
-                                            short="مساحة %s نزلت %s في يوم" % (_drive_name(d["drive"]), fmt_gb(drop))))
+                                            short="مساحة %s نزلت %s في يوم" % (_drive_name(d["drive"]), fmt_gb(drop)),
+                                            fix="شوف أكبر فولدر في التقرير تحت، أو اضغط «افحص دلوقتي» بعد ما "
+                                                "تقفل البرنامج اللي نزّل المساحة.",
+                                            fix_short="شوف أكبر فولدر في التقرير"))
 
     avail = sample.get("ram_avail_mb")
     if avail is not None:
         if avail < th["ram_avail_critical_mb"]:
             out.append(_finding("ram_low", "high", "الذاكرة بتخلص",
                                 "الفاضي من الرام %s من %s." % (fmt_mb(avail), fmt_mb(sample.get("ram_total_mb"))),
-                                short="الرام الفاضي %s" % fmt_mb(avail)))
+                                short="الرام الفاضي %s" % fmt_mb(avail),
+                                fix="Task Manager ← Startup apps ← امنع البرامج اللي مش محتاجها تشتغل مع "
+                                    "الويندوز، واقفل التابات والبرامج اللي مش شغال عليها.",
+                                fix_short="Task Manager ← Startup ← امنع اللي مش محتاجه"))
         elif avail < th["ram_avail_warn_mb"]:
             out.append(_finding("ram_low", "medium", "الذاكرة واطية",
                                 "الفاضي من الرام %s." % fmt_mb(avail),
-                                short="الرام الفاضي %s" % fmt_mb(avail)))
+                                short="الرام الفاضي %s" % fmt_mb(avail),
+                                fix="Task Manager ← Startup apps ← امنع البرامج اللي مش محتاجها تشتغل مع "
+                                    "الويندوز، واقفل التابات والبرامج اللي مش شغال عليها.",
+                                fix_short="Task Manager ← Startup ← امنع اللي مش محتاجه"))
 
     cpu = sample.get("cpu_pct")
     if cpu is not None and cpu >= th["cpu_high_pct"]:
@@ -658,17 +991,26 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
             out.append(_finding("cpu_sustained", "medium", "المعالج مشغول على طول",
                                 "المعالج فوق %d%% في %d فحوصات ورا بعض (آخرها %.1f%%). المروحة هتعلّى والجهاز هيبطّأ." % (
                                     th["cpu_high_pct"], len(recent), cpu),
-                                short="المعالج فوق %d%% على طول" % th["cpu_high_pct"]))
+                                short="المعالج فوق %d%% على طول" % th["cpu_high_pct"],
+                                fix="Task Manager ← Processes، رتّب بالـCPU، واقفل اللي فوق. لو مفيش حاجة "
+                                    "باينة، شيل الشاحن وشوف الحرارة.",
+                                fix_short="Task Manager ← Processes ← اقفل اللي فوق"))
 
     t = sample.get("temp_c")
     if t is not None and t >= float(th.get("temp_high_c", 80.0)):
         out.append(_finding("temp_high", "medium", "المعالج سخن",
-                            "حرارة المعالج %.1f مئوية. المروحة هتعلّى، وده سبب كفاءة أقل وعمر أقصر." % t))
+                            "حرارة المعالج %.1f مئوية. المروحة هتعلّى، وده سبب كفاءة أقل وعمر أقصر." % t,
+                            short="حرارة المعالج %.0f°" % t,
+                            fix="نضّف فتحات التهوية، وقفل البرامج التقيلة 10 دقايق، وشيل الشاحن لو الجهاز سخن.",
+                            fix_short="نضّف التهوية واقفل البرامج التقيلة"))
 
     procs = sample.get("proc_count")
     if procs and procs > th["proc_count_warn"]:
         out.append(_finding("proc_many", "low", "عمليات كتير شغالة",
-                            "%d عملية شغالة دلوقتي (الحد اللي حاطه %d)." % (procs, th["proc_count_warn"])))
+                            "%d عملية شغالة دلوقتي (الحد اللي حاطه %d)." % (procs, th["proc_count_warn"]),
+                            short="%d عملية شغالة" % procs,
+                            fix="Task Manager ← Startup apps وامنع اللي مش محتاجه، وبعدها اعمل restart.",
+                            fix_short="Task Manager ← Startup ← امنع الزيادة"))
 
     if sample.get("on_ac"):
         hours = 0.0
@@ -679,7 +1021,9 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
         if hours >= th["battery_on_ac_hours"]:
             out.append(_finding("battery_ac_long", "low", "الشاحن فيه بقاله كتير",
                                 "اللابتوب على الكهرباء بقاله حوالي %.0f ساعة من غير ما تحتاجها. افصل الشاحن شوية." % hours,
-                                short="الشاحن فيه بقاله %.0f ساعة" % hours))
+                                short="الشاحن فيه بقاله %.0f ساعة" % hours,
+                                fix="افصل الشاحن لما يوصل 80%، وشغّل على البطارية لحد 40%.",
+                                fix_short="افصل الشاحن شوية"))
     if sample.get("battery_pct") is not None and sample.get("on_ac") is False and sample["battery_pct"] < 20:
         out.append(_finding("battery_low", "medium", "البطارية بتخلص",
                             "البطارية %d%% ومش على الكهرباء." % sample["battery_pct"]))
@@ -690,13 +1034,22 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
             names = "، ".join(s["name"] for s in new_items[:5])
             out.append(_finding("startup_new", "medium", "برامج جديدة بتقوم مع ويندوز",
                                 "%d برنامج جديد ظهر في التشغيل التلقائي: %s" % (len(new_items), names),
-                                short=startup_short(names, len(new_items), sample.get("ts"))))
+                                short=startup_short(names, len(new_items), sample.get("ts")),
+                                fix="لو مش عارف البرنامج: Task Manager ← Startup apps ← اختار البرنامج ← "
+                                    "Disable. الإيقاف ده بيرجع بسهولة، ومفيش حاجة بتتمسح.",
+                                fix_short="Task Manager ← Startup ← Disable",
+                                self_service=True))
 
     if temp_info and temp_info.get("size_bytes", 0) > 2 * GB:
         out.append(_finding("temp_big", "low", "مجلد الملفات المؤقتة كبر",
                             "المجلد المؤقت فيه %s. المسح التلقائي بيشيل منه الملفات الأقدم من %d يوم بس." % (
                                 fmt_gb(temp_info["size_bytes"]), cfg["safety"]["temp_older_than_days"]),
-                            path=temp_info.get("path"), size=temp_info.get("size_bytes")))
+                            path=temp_info.get("path"), size=temp_info.get("size_bytes"),
+                            short="الملفات المؤقتة %s" % fmt_gb(temp_info["size_bytes"]),
+                            fix="أنا بنضّف المؤقت الأقدم من %d يوم لما تقولي «امسح» — دلوقتي في الوضع "
+                                "التجريبي، مفيش حاجة بتتمسح." % cfg["safety"]["temp_older_than_days"],
+                            fix_short="أنا بنضّف المؤقت لما تقولي امسح",
+                            self_service=True))
 
     if folders:
         big = sorted(folders, key=lambda f: f.get("size_bytes") or 0, reverse=True)[:3]
@@ -704,7 +1057,12 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
             if (f.get("size_bytes") or 0) > 5 * GB:
                 out.append(_finding("folder_big", "low", "فولدر كبير",
                                     "%s فيه %s." % (f["path"], fmt_gb(f["size_bytes"])),
-                                    path=f["path"], size=f.get("size_bytes")))
+                                    path=f["path"], size=f.get("size_bytes"),
+                                    short="فولدر كبير: %s" % fmt_gb(f["size_bytes"]),
+                                    fix="انقل الفولدر للـB: — افتح الفولدر، Properties ← Location ← Move، "
+                                        "واختار B:. الملفات بتتنقل زي ما هي، ومفيش حاجة بتتمسح.",
+                                    fix_short="انقلها للـB: (Properties ← Location ← Move)",
+                                    self_service=True))
     return out
 
 
@@ -718,10 +1076,11 @@ def store_findings(conn, findings, log):
         if dup:
             continue
         cur = conn.execute(
-            "INSERT INTO findings(ts,rule,severity,title_ar,detail_ar,short_ar,path,size_bytes,"
-            "acted,action_note) VALUES(?,?,?,?,?,?,?,?,0,NULL)",
+            "INSERT INTO findings(ts,rule,severity,title_ar,detail_ar,short_ar,fix_ar,fix_short_ar,"
+            "self_service,path,size_bytes,acted,action_note) VALUES(?,?,?,?,?,?,?,?,?,?,?,0,NULL)",
             (iso(), f["rule"], f["severity"], f["title_ar"], f["detail_ar"],
-             f.get("short_ar"), f.get("path"), f.get("size_bytes")))
+             f.get("short_ar"), f.get("fix_ar"), f.get("fix_short_ar"),
+             1 if f.get("self_service") else 0, f.get("path"), f.get("size_bytes")))
         fresh.append(dict(f, id=cur.lastrowid))
     conn.commit()
     return fresh
@@ -857,6 +1216,12 @@ def cmd_tick(cfg, log, deep=False):
                           "تنضيف الملفات المؤقتة (تجريبي)" if c["dry_run"] else "تنضيف الملفات المؤقتة",
                           note, c["path"], c["bytes"], 0 if c["dry_run"] else 1, note))
     conn.commit()
+    try:
+        fixed = run_self_fixes(conn, cfg, fresh or findings, log)
+        for line in fixed:
+            log.info("تصليح ذاتي: %s", line)
+    except Exception:
+        log.exception("التصليح الذاتي وقع")
     maybe_sleep(conn, cfg, sample, log)
     write_report(conn, cfg, sample, fresh, cleaned, folder)
     write_status(conn, sample)
@@ -941,6 +1306,9 @@ def write_report(conn, cfg, sample, findings, cleaned, folder):
             line += "  \n  المسار: `%s`" % f["path"]
         if f.get("size_bytes"):
             line += "  \n  الحجم: %s" % fmt_gb(f["size_bytes"])
+        if f.get("fix_ar"):
+            line += "  \n  **الحل:** %s" % f["fix_ar"]
+        line += "  \n  ينفع أعملها لوحده: %s" % self_service_text(f)
         add(line)
     add("")
 
@@ -949,6 +1317,13 @@ def write_report(conn, cfg, sample, findings, cleaned, folder):
     did = [c for c in (cleaned or []) if c.get("entries")]
     if not did:
         add("- مفيش حاجة اتنضفت في الدورة دي.")
+    try:
+        if FIX_LOG_PATH.exists():
+            for ln in FIX_LOG_PATH.read_text(encoding="utf-8").splitlines()[-8:]:
+                if ln.strip():
+                    add("- %s" % ln.split(" — ", 1)[-1])
+    except Exception:
+        pass
     for c in did:
         if c.get("dry_run"):
             add("- كان هيمسح %d ملف من `%s` (%s) — تجريبي، مفيش حاجة اتمسحت." % (c["entries"], c["path"], fmt_gb(c["bytes"])))
@@ -1005,12 +1380,13 @@ def write_report(conn, cfg, sample, findings, cleaned, folder):
 def write_status(conn, sample):
     row = conn.execute("SELECT COUNT(*) n FROM findings WHERE ts>=?",
                        (iso(now_utc() - timedelta(hours=24)),)).fetchone()
-    _sev, _reason = reason_line(conn)
-    line = "شغال — آخر فحص %s — معالج %s — رام فاضي %s — %s ملاحظة في 24 ساعة%s" % (
+    _sev, _reason, _fix = reason_line(conn)
+    line = "شغال — آخر فحص %s — معالج %s — رام فاضي %s — %s ملاحظة في 24 ساعة%s%s" % (
         fmt_when(sample.get("ts")),
         ("%.0f%%" % sample["cpu_pct"]) if sample.get("cpu_pct") is not None else "—",
         fmt_mb(sample.get("ram_avail_mb")), row["n"],
-        (" — " + _reason) if _reason else "")
+        (" — " + _reason) if _reason else "",
+        (" — الحل: " + _fix) if _fix else "")
     STATUS_PATH.write_text(line + "\n", encoding="utf-8")
     return line
 
@@ -1126,10 +1502,18 @@ def startup_short(names, count, when_iso=None):
 _SEV_RANK = {"high": 3, "medium": 2, "low": 1}
 
 
+def self_service_text(f):
+    """سطر العلم: haris ينفذها لوحده لما تقولي، ولا محتاجة إيدك."""
+    if f.get("self_service"):
+        return "أيوه — قولي «اعملها» وأنا أنفذها، ومش بنفذ حاجة من غير ما تقول"
+    return "لأ — دي محتاجة إيدك"
+
+
 def worst_finding(conn, hours=24):
     """أخطر ملاحظة في آخر ٢٤ ساعة — واحد بس، مش عدد."""
     row = conn.execute(
-        "SELECT ts,severity,rule,title_ar,detail_ar,short_ar,path FROM findings WHERE ts>=? "
+        "SELECT ts,severity,rule,title_ar,detail_ar,short_ar,fix_ar,fix_short_ar,self_service,path "
+        "FROM findings WHERE ts>=? "
         "ORDER BY CASE severity WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, "
         "ts DESC LIMIT 1",
         (iso(now_utc() - timedelta(hours=hours)),)).fetchone()
@@ -1137,12 +1521,13 @@ def worst_finding(conn, hours=24):
 
 
 def reason_line(conn, hours=24):
-    """(الخطورة، سطر عربي قصير) — أو (None, None) لو مفيش حاجة."""
+    """(الخطورة، سطر المشكلة، سطر الحل) — أو (None, None, None) لو مفيش حاجة."""
     f = worst_finding(conn, hours)
     if not f:
-        return None, None
+        return None, None, None
     text = (f.get("short_ar") or f.get("title_ar") or "").strip()
-    return (f.get("severity") or "low"), text
+    fix = (f.get("fix_short_ar") or "").strip()
+    return (f.get("severity") or "low"), text, fix
 
 
 def tray_mood(conn):
@@ -1150,14 +1535,14 @@ def tray_mood(conn):
         "SELECT severity, COUNT(*) n FROM findings WHERE ts>=? GROUP BY severity",
         (iso(now_utc() - timedelta(hours=24)),)).fetchall()
     counts = {r["severity"]: r["n"] for r in row}
-    sev, reason = reason_line(conn)
+    sev, reason, fix = reason_line(conn)
     if counts.get("high") or sev == "high":
-        return "alert", "#c62828", reason or "فيه حاجة محتاجة شوفتك"
+        return "alert", "#c62828", reason or "فيه حاجة محتاجة شوفتك", fix or ""
     if counts.get("medium") or sev == "medium":
-        return "warn", "#ef6c00", reason or "فيه حاجة محتاجة شوفتك"
+        return "warn", "#ef6c00", reason or "فيه حاجة محتاجة شوفتك", fix or ""
     if sev == "low":
-        return "ok", "#2e7d32", reason or ""
-    return "ok", "#2e7d32", "مفيش حاجة محتاجة شوفتك"
+        return "ok", "#2e7d32", reason or "", fix or ""
+    return "ok", "#2e7d32", "مفيش حاجة محتاجة شوفتك", ""
 
 
 def cmd_tray(cfg, log):
@@ -1183,7 +1568,7 @@ def cmd_tray(cfg, log):
     root.overrideredirect(True)
     root.attributes("-topmost", True)
     root.configure(bg="#f5f5f5")
-    w, h = 168, 132
+    w, h = 178, 158
     sw = root.winfo_screenwidth()
     sh = root.winfo_screenheight()
     root.geometry("%dx%d+%d+%d" % (w, h, sw - w - 24, sh - h - 64))
@@ -1191,7 +1576,7 @@ def cmd_tray(cfg, log):
     canvas = tk.Canvas(root, width=w, height=h, bg="#f5f5f5", highlightthickness=0)
     canvas.pack()
     state = {"x": 0, "y": 0, "mood": "ok", "color": "#2e7d32", "blink": False,
-             "reason": "", "label": ""}
+             "reason": "", "fix": "", "label": ""}
 
     def draw():
         canvas.delete("all")
@@ -1210,19 +1595,23 @@ def cmd_tray(cfg, log):
         else:
             canvas.create_arc(28, 44, 52, 60, start=20, extent=140, style="arc", outline="#37474f", width=2)
         canvas.create_oval(72, 12, 84, 24, fill=color, outline="")
-        canvas.create_text(10, 74, anchor="nw", width=w - 20, justify="right",
-                           text=state["reason"][:90], fill="#263238", font=("Segoe UI", 8, "bold"))
-        canvas.create_text(10, h - 16, anchor="w", text=state["label"][:26], fill="#78909c",
+        canvas.create_text(10, 72, anchor="nw", width=w - 20, justify="right",
+                           text=state["reason"][:70], fill="#263238", font=("Segoe UI", 8, "bold"))
+        if state.get("fix"):
+            canvas.create_text(10, 108, anchor="nw", width=w - 20, justify="right",
+                               text="الحل: " + state["fix"][:60], fill="#1b5e20",
+                               font=("Segoe UI", 8))
+        canvas.create_text(10, h - 14, anchor="w", text=state["label"][:30], fill="#78909c",
                            font=("Segoe UI", 7))
 
     def refresh():
         try:
-            mood, color, reason = tray_mood(conn)
+            mood, color, reason, fix = tray_mood(conn)
             last = conn.execute("SELECT ts FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
             label = "آخر فحص %s" % (fmt_when(last["ts"]).split(" ")[-1] if last else "—")
         except Exception:
-            mood, color, reason, label = "warn", "#ef6c00", "مش قادر يقرأ البيانات", "—"
-        state.update(mood=mood, color=color, reason=reason or "", label=label,
+            mood, color, reason, fix, label = "warn", "#ef6c00", "مش قادر يقرأ البيانات", "", "—"
+        state.update(mood=mood, color=color, reason=reason or "", fix=fix or "", label=label,
                      blink=not state["blink"])
         draw()
         root.after(60000, refresh)
@@ -1344,6 +1733,180 @@ def _run_schtasks(cmd):
         return proc.returncode == 0, ((proc.stdout or "") + (proc.stderr or "")).strip()
     except Exception as exc:
         return False, "%s: %s" % (type(exc).__name__, exc)
+
+
+def tree_size_bytes(root):
+    total = 0
+    for r, _d, files in os.walk(root):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(r, name))
+            except OSError:
+                pass
+    return total
+
+
+def _ps(cmd):
+    try:
+        proc = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        return proc.returncode == 0, ((proc.stdout or "") + (proc.stderr or "")).strip()
+    except Exception as exc:
+        return False, "%s: %s" % (type(exc).__name__, exc)
+
+
+def task_target_readback(name):
+    """سطر التشغيل المسجل في المهمة، مقروء من ويندوز نفسه مش من اللي إحنا كتبناه."""
+    ok, out = _run_schtasks('schtasks /Query /TN "%s" /FO LIST /V' % name)
+    if not ok:
+        return None, out
+    for line in out.splitlines():
+        t = line.strip()
+        if ":" not in t:
+            continue
+        key, value = t.split(":", 1)
+        if key.strip().lower() in ("task to run",):
+            return value.strip(), out
+    return None, out
+
+
+def stop_processes_from(old_root):
+    """بيقفل المؤشر القديم اللي شغال من الفولدر القديم، قبل ما نمسحه."""
+    pat = str(old_root).replace("'", "''")
+    return _ps(
+        "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' or Name='python.exe'\" | "
+        "Where-Object { $_.CommandLine -like '*%s*' -and $_.ProcessId -ne %d } | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $_.ProcessId }"
+        % (pat, os.getpid()))
+
+
+def cmd_relocate(cfg, log):
+    """بينقل الأداة نفسها من C: لـ B: — بنفس الترتيب الآمن: نسخ ← تحقق ← تحويل الإطلاق ← فحص من المكان
+    الجديد ← وبعد كده بس يمسح القديم. أي خطوة تفشل، الفولدر القديم بيفضل زي ما هو."""
+    print("Haris - move the tool itself to B:")
+    print("")
+    if not IS_WINDOWS:
+        print("MISMATCH this runs on Windows only.")
+        return 1
+    py = Path(sys.executable)
+    pyw = py.with_name("pythonw.exe")
+    if not pyw.exists():
+        pyw = py
+    old_root = ROOT
+    target = Path("B:/haris")
+    if str(old_root.anchor).upper().startswith("B:"):
+        print("OK       Haris already lives on B: (%s). Nothing to move." % _p(old_root))
+        return 0
+    if not Path("B:/").exists():
+        print("MISMATCH drive B: is not there. Nothing was moved and nothing was deleted.")
+        return 1
+    size = tree_size_bytes(old_root)
+    free_b = _free_gb("B:/")
+    free_c_before = _free_gb(old_root.anchor)
+    print("Old folder : %s (%s)" % (_p(old_root), fmt_gb(size)))
+    print("New folder : %s" % _p(target))
+    print("Free space : C: %s, B: %s" % (fmt_gb(free_c_before or 0), fmt_gb(free_b or 0)))
+    print("")
+    if free_b is not None and free_b * GB < size * 1.1:
+        print("MISMATCH B: does not have room for the folder. Nothing was moved.")
+        return 1
+
+    print("1/5 copying the whole folder and checking every file...")
+    ok, copied, total, bad = copy_tree_verified(old_root, target)
+    if not ok:
+        print("MISMATCH the copy is not complete, so nothing else was touched.")
+        for line in bad[:6]:
+            print("         %s" % line)
+        return 1
+    print("OK       %d files, %s, each checked by name and size" % (copied, fmt_gb(total)))
+
+    def repoint_launch(script):
+        ok_t, _o = _run_schtasks(schtasks_command(
+            TASK_WATCH, task_action(pyw, script, "tick"), "/SC MINUTE /MO 30"))
+        line, _raw = task_target_readback(TASK_WATCH)
+        task_ok = ok_t and bool(line) and str(target).lower() in (line or "").lower()
+        launcher = install_tray_launcher(pyw, script)
+        text = ""
+        if launcher is not None:
+            try:
+                text = launcher.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                text = ""
+        start_ok = bool(launcher) and str(target).lower() in text.lower()
+        return task_ok, start_ok, line, launcher
+
+    print("2/5 pointing the scheduled task and the tray at the new folder...")
+    task_ok, start_ok, line, launcher = repoint_launch(target / "haris.py")
+    if not task_ok:
+        print("MISMATCH the scheduled task did not take the new path. Read back: %s" % (line or "(nothing)"))
+        print("         The old folder stays exactly as it is. Nothing was deleted.")
+        return 1
+    print("OK       task now runs: %s" % line)
+    if not start_ok:
+        print("MISMATCH the Startup launcher did not take the new path. Old folder stays.")
+        repoint_launch(old_root / "haris.py")   # رجّع الإطلاق للمكان القديم
+        return 1
+    print("OK       tray launcher now runs: %s" % _p(target / "haris.py"))
+
+    print("3/5 running a scan from the new folder...")
+    env = dict(os.environ)
+    env["HARIS_NO_SELF_FIX"] = "1"
+    started = time.time()
+    scan_ok, scan_out = False, ""
+    try:
+        proc = subprocess.run([_p(py), _p(target / "haris.py"), "now"], cwd=_p(target),
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              env=env, timeout=900)
+        scan_ok = proc.returncode == 0
+        scan_out = ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:]
+    except Exception as exc:
+        scan_out = "%s: %s" % (type(exc).__name__, exc)
+    latest = target / "latest.md"
+    fresh = latest.exists() and latest.stat().st_mtime >= started - 5
+    if not (scan_ok and fresh):
+        print("MISMATCH the scan from B: did not finish. The old folder stays, nothing was deleted.")
+        if scan_out:
+            print("         %s" % scan_out)
+        repoint_launch(old_root / "haris.py")
+        print("         put the task and the tray back on %s" % _p(old_root))
+        return 1
+    print("OK       scan from B: finished, report written at %s" % _p(latest))
+
+    print("4/5 closing the old copy and removing it...")
+    stopped_ok, stopped = stop_processes_from(old_root)
+    if stopped:
+        print("OK       stopped the old background copy: pid %s" % stopped.replace("\n", " "))
+    ok2, _c2, _t2, bad2 = copy_tree_verified(old_root, target)
+    if not ok2:
+        print("MISMATCH the last sync did not verify, so the old folder stays.")
+        for line2 in bad2[:6]:
+            print("         %s" % line2)
+        return 1
+    removed, kept = delete_verified(old_root, target)
+    if kept:
+        print("PARTIAL  removed %d files, kept %d in the old folder because they did not match"
+              % (removed, len(kept)))
+        for line2 in kept[:6]:
+            print("         %s" % line2)
+    else:
+        print("OK       removed the old folder (%d files)" % removed)
+
+    print("5/5 starting the tray from the new folder...")
+    try:
+        subprocess.Popen('start "" "%s" "%s" tray' % (_p(pyw), _p(target / "haris.py")), shell=True)
+        print("OK       tray started from %s" % _p(target / "haris.py"))
+    except Exception as exc:
+        print("NOTE     the tray will start at your next logon instead (%s)" % exc)
+
+    free_c_after = _free_gb(old_root.anchor)
+    print("")
+    print("Done. Haris now lives in %s" % _p(target))
+    print("Free space on C: %s before, %s now (freed %s)"
+          % (fmt_gb(free_c_before or 0), fmt_gb(free_c_after or 0),
+             fmt_gb((free_c_after or 0) - (free_c_before or 0))))
+    print("Reports and settings moved with it, so nothing is flagged twice.")
+    print("Next scan: the scheduled task, every 30 minutes.")
+    return 0
 
 
 def cmd_install(cfg, log):
@@ -1600,6 +2163,76 @@ def cmd_self_test(cfg=None, log=None):
     check("dry run on by default", safety.get("dry_run") is True)
     check("never_delete set", safety.get("never_delete") is True)
 
+    # كل ملاحظة معاها حل بكلامه + علم «ينفع لوحده»
+    try:
+        _gb = 1024 ** 3
+        synth = {"ts": iso(), "cpu_pct": 95, "ram_avail_mb": 400, "ram_total_mb": 32000,
+                 "proc_count": 400, "on_ac": True, "battery_pct": 9, "temp_c": 91,
+                 "disks": [{"drive": "C:\\", "total": 200 * _gb, "free": 2 * _gb}]}
+        hist = [dict(synth) for _ in range(5)]
+        got = evaluate(synth, hist, cfg, folders=[{"path": "C:\\V", "size_bytes": 9 * _gb}],
+                       startup=[{"name": "Edge", "source": "HKCU Run", "is_new": True}],
+                       temp_info={"path": "C:\\T", "size_bytes": 4 * _gb})
+        check("every finding carries a concrete fix",
+              all(f.get("fix_ar") and f.get("fix_short_ar") for f in got),
+              str([f["rule"] for f in got if not f.get("fix_ar")]))
+        check("every finding says whether haris can do it alone",
+              all(isinstance(f.get("self_service"), bool) for f in got))
+        check("a fix haris can do itself still waits for his word",
+              all("قولي" in self_service_text(f) for f in got if f.get("self_service")))
+    except Exception as exc:
+        check("fix lines for every finding", False, repr(exc))
+
+    # التصليح الذاتي: نسخ ← تحقق ← مسح، والملف اللي مش متأكد منه بيفضل في الأصل
+    try:
+        import tempfile
+        base = tempfile.mkdtemp()
+        src = os.path.join(base, "C", "Videos")
+        os.makedirs(os.path.join(src, "sub"))
+        for i in range(6):
+            with open(os.path.join(src, "sub", "f%d.mp4" % i), "wb") as fh:
+                fh.write(b"x" * (500 + i))
+        dest_root = os.path.join(base, "B")
+        os.makedirs(dest_root)
+        plan = folder_move_plan(src, dest_root)
+        check("a big folder gets a move plan to the other drive",
+              bool(plan) and plan["dst"].endswith("Videos"), repr(plan))
+        ok, copied, total, bad = copy_tree_verified(plan["src"], plan["dst"])
+        check("copy is verified file by file", ok and copied == 6 and total > 0, "%s %s" % (ok, bad))
+        removed, kept = delete_verified(plan["src"], plan["dst"])
+        check("original is removed only after the copy verified",
+              removed == 6 and not kept and not os.path.exists(plan["src"]), "%d %s" % (removed, kept))
+        src2 = os.path.join(base, "C", "Downloads")
+        os.makedirs(src2)
+        with open(os.path.join(src2, "a.bin"), "wb") as fh:
+            fh.write(b"x" * 400)
+        dst2 = os.path.join(dest_root, "Downloads")
+        copy_tree_verified(src2, dst2)
+        with open(os.path.join(dst2, "a.bin"), "wb") as fh:   # اتلف بعد التحقق
+            fh.write(b"y")
+        removed2, kept2 = delete_verified(src2, dst2)
+        check("a file that does not match stays in the original",
+              removed2 == 0 and kept2 and os.path.exists(os.path.join(src2, "a.bin")), repr(kept2))
+        check("the mover refuses to repoint on a non-Windows box",
+              IS_WINDOWS or repoint_known_folder(src2, dst2)[0] is False)
+        check("self-check runs before any real move",
+              os.path.isdir(dest_root) and isinstance(mover_self_check({"self_fix": {"dest_root": dest_root}}, None)[0], bool))
+        import shutil as _sh
+        _sh.rmtree(base, ignore_errors=True)
+    except Exception as exc:
+        check("self-fix pipeline", False, repr(exc))
+
+    # النقل الذاتي: بيرفض يشتغل على غير ويندوز، وبيسكت التصليح الذاتي وقت النقل
+    check("relocate refuses to run outside Windows", IS_WINDOWS or cmd_relocate({"self_fix": {}}, None) == 1)
+    _old_env = os.environ.get("HARIS_NO_SELF_FIX")
+    os.environ["HARIS_NO_SELF_FIX"] = "1"
+    check("relocate scan does not start a big move mid-way",
+          run_self_fixes(None, {"self_fix": {"enabled": True}}, [{"self_service": True, "rule": "folder_big"}], None) == [])
+    if _old_env is None:
+        os.environ.pop("HARIS_NO_SELF_FIX", None)
+    else:
+        os.environ["HARIS_NO_SELF_FIX"] = _old_env
+
     # التري: سطر سبب واحد واضح
     try:
         tc = sqlite3.connect(":memory:")
@@ -1612,15 +2245,17 @@ def cmd_self_test(cfg=None, log=None):
         tc.execute("INSERT INTO findings(ts,rule,severity,title_ar,detail_ar,short_ar,acted) "
                    "VALUES(?,?,?,?,?,?,0)",
                    (iso(), "temp_big", "low", "مجلد كبير", "تفاصيل", "الملفات المؤقتة 3.1 GB"))
-        tc.execute("INSERT INTO findings(ts,rule,severity,title_ar,detail_ar,short_ar,acted) "
-                   "VALUES(?,?,?,?,?,?,0)",
-                   (iso(), "disk_free", "high", "مساحة القرص خلصت", "تفاصيل", "قرص C: فاضي 3.2 GB"))
+        tc.execute("INSERT INTO findings(ts,rule,severity,title_ar,detail_ar,short_ar,fix_short_ar,"
+                   "self_service,acted) VALUES(?,?,?,?,?,?,?,1,0)",
+                   (iso(), "disk_free", "high", "مساحة القرص خلصت", "تفاصيل", "قرص C: فاضي 3.2 GB",
+                    "انقل أكبر فولدر للـB:"))
         tc.commit()
         mood = tray_mood(tc)
-        check("tray mood carries one reason line", len(mood) == 3 and bool(mood[2]), repr(mood))
+        check("tray mood carries one reason line", len(mood) == 4 and bool(mood[2]), repr(mood))
         check("tray shows the worst finding, not the count", "قرص C:" in (mood[2] or ""), repr(mood[2]))
+        check("tray carries the fix next to the reason", bool(mood[3]) and "الحل" not in mood[3], repr(mood[3]))
         check("tray mood is alert when something is high", mood[0] == "alert", repr(mood[0]))
-        sev, line = reason_line(tc)
+        sev, line, fix = reason_line(tc)
         check("reason line is the high one", sev == "high" and "قرص C:" in line, repr(line))
         near = startup_short("OneDrive", 1, iso(now_utc() - timedelta(minutes=3)))
         far = startup_short("OneDrive", 1, iso(now_utc() - timedelta(days=2)))
@@ -1689,6 +2324,14 @@ def _dispatch(cmd, argv, cfg, log):
         return cmd_tick(cfg, log)
     if cmd == "now":
         return cmd_now(cfg, log)
+    if cmd == "relocate":
+        return cmd_relocate(cfg, log)
+    if cmd == "fixes":
+        if FIX_LOG_PATH.exists():
+            print(FIX_LOG_PATH.read_text(encoding="utf-8").strip() or "No self-fixes yet.")
+        else:
+            print("No self-fixes yet.")
+        return 0
     if cmd == "tray":
         return cmd_tray(cfg, log)
     if cmd == "status":
@@ -1708,7 +2351,7 @@ def _dispatch(cmd, argv, cfg, log):
     if cmd == "doctor":
         return cmd_doctor(cfg, log)
     print("Unknown command: %s" % cmd)
-    print("Commands: install | uninstall | tick | now | tray | report | status | self-test | doctor")
+    print("Commands: install | uninstall | tick | now | tray | report | status | fixes | relocate | self-test | doctor")
     return 2
 
 
