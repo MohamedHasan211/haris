@@ -2813,36 +2813,103 @@ def _norm_ar(text):
     return re.sub(r"\s+", " ", t).strip()
 
 
-ASK_INTENTS = [
-    # (الاسم، كلمات، نوع، شرح بالعربي)
-    ("bin", ("السله", "سله", "المحذوفات", "recycle", "bin"), "destructive", "أفضّي سلة المحذوفات"),
-    ("migrate", ("انقل", "نقل", "هات من", "فيديوهات", "فيديو", "تنزيلات", "downloads", "محتوي الفولدر"), "destructive", "أنقل الفيديوهات والتنزيلات لـ B:"),
-    ("relocate", ("انقل نفسك", "نقل نفسك", "حول نفسك"), "destructive", "أنقل الأداة نفسها لـ B:"),
-    ("stop", ("وقف", "هود", "هوّد", "اقفل", "اطفي", "ايقاف", "stop"), "destructive", "أوقف الفحص التلقائي والمؤشر"),
-    ("space", ("فضي", "فضا", "مساحه", "مساحة", "جيجا", "نضف", "نظف", "كاش", "تمب", "temp", "space", "فاضي", "زحمه", "مليان"), "destructive", "أفضّي مساحة على C:"),
-    ("report", ("تقرير", "التقرير", "ارقام", "الارقام", "ملخص", "report", "اخر تقرير"), "safe", "أقرا لك آخر تقرير"),
-    ("status", ("حاله", "حالة", "اخبار", "الاخبار", "status", "اخر فحص"), "safe", "أقول لك آخر فحص"),
-    ("startup", ("بتقوم مع ويندوز", "التشغيل التلقائي", "ستارت اب", "startup", "برامج التشغيل", "مع الويندوز"), "safe", "أعرض البرامج اللي بتقوم مع ويندوز"),
-    ("update", ("حدث نفسك", "حدث", "تحديث", "update"), "safe", "أقول لك سطر التحديث"),
-    ("doctor", ("فحص", "doctor", "بايظ", "مشكله", "مشكله"), "safe", "أعمل فحص للأداة نفسها"),
+HARIS_ACTIONS = [
+    # كل أمر في الأداة له كارت هنا — والنافذة بتتبني من القايمة دي لوحدها.
+    # key: اسم الأمر الداخلي | group: تحت أي عنوان | label: اللي على الكارت
+    # desc: سطر واحد يقول بيعمل إيه | kind: safe أو destructive
+    # keys: الكلمات اللي بتفهمها الكتابة الحرة | say: الجملة اللي بتتنفذ | run: ask/update/shortcut
+    {"key": "status", "group": "الحالة والتقارير", "label": "الحالة",
+     "desc": "آخر قراية للجهاز: مساحة، رام، وقرار الفحص", "kind": "safe",
+     "keys": ("حاله", "حالة", "اخبار", "الاخبار", "status", "اخر فحص"), "say": "الحالة", "run": "ask"},
+    {"key": "report", "group": "الحالة والتقارير", "label": "التقرير",
+     "desc": "آخر تقرير مكتوب بالعربي", "kind": "safe",
+     "keys": ("تقرير", "التقرير", "ملخص", "report", "ارقام", "الارقام"), "say": "التقرير", "run": "ask"},
+    {"key": "procs", "group": "الحالة والتقارير", "label": "إيه اللي بياكل الجهاز",
+     "desc": "أعلى العمليات في المعالج وفي الرام", "kind": "safe",
+     "keys": ("بياكل", "واكل", "المعالج", "الرام", "الذاكره", "cpu", "ram", "عمليات",
+              "processes", "بطيء", "تقلان"), "say": "ايه اللي بياكل الجهاز", "run": "ask"},
+    {"key": "startup", "group": "الحالة والتقارير", "label": "بيقوم مع ويندوز",
+     "desc": "كل اللي بيفتح مع ويندوز، وموسوم مين تبع مايكروسوفت", "kind": "safe",
+     "keys": ("بتقوم مع ويندوز", "مع ويندوز", "التشغيل التلقائي", "ستارت اب", "startup",
+              "برامج التشغيل"), "say": "البرامج اللي بتقوم مع ويندوز", "run": "ask"},
+    {"key": "selfrun", "group": "الحالة والتقارير", "label": "حارس في الخلفية؟",
+     "desc": "هل فيه نسخة من حارس شغالة دلوقتي", "kind": "safe",
+     "keys": ("حارس شغال", "شغال في الخلفيه", "حارس في الخلفيه", "is haris running"),
+     "say": "حارس شغال في الخلفية", "run": "ask"},
+    {"key": "noise", "group": "الحالة والتقارير", "label": "إيه الشغال بلا سبب",
+     "desc": "اللي بيقوم مع ويندوز واللي بياكل الجهاز في إجابة واحدة", "kind": "safe",
+     "keys": ("بلا سبب", "من غير سبب", "في الخلفيه", "background", "حاجه شغاله", "حاجات شغاله"),
+     "say": "فيه حاجة شغالة بلا سبب في الخلفية", "run": "ask"},
+    {"key": "doctor", "group": "الحالة والتقارير", "label": "فحص الأداة",
+     "desc": "أفحص حارس نفسه وأقول لك فيه إيه", "kind": "safe",
+     "keys": ("فحص", "doctor", "بايظ", "مشكله"), "say": "افحص نفسك", "run": "ask"},
+    {"key": "help", "group": "الحالة والتقارير", "label": "المساعدة",
+     "desc": "كل اللي أقدر أعمله، مكتوب", "kind": "safe",
+     "keys": ("مساعده", "help", "بتعرف تعمل ايه", "بتعمل ايه"), "say": "المساعدة", "run": "ask"},
+
+    {"key": "space_check", "group": "المساحة والإعدادات", "label": "افحص المساحة",
+     "desc": "أقيس القرص C وأوريك الخطة، من غير ما أمسح حاجة", "kind": "safe",
+     "keys": ("افحص المساحه", "المساحه كام", "قيس المساحه", "فاضي كام", "space check"),
+     "say": "افحص المساحة", "run": "ask"},
+    {"key": "update", "group": "المساحة والإعدادات", "label": "تحديث نفسه",
+     "desc": "أجيب آخر نسخة من GitHub وأنسخ كل ملفات الأداة", "kind": "safe",
+     "keys": ("حدث نفسك", "تحديث", "update"), "say": "حدث نفسك", "run": "update"},
+    {"key": "shortcut", "group": "المساحة والإعدادات", "label": "اختصار على الديسكتوب",
+     "desc": "أعمل اختصار بأيقونة يفتح النافذة دي", "kind": "safe",
+     "keys": ("اختصار", "shortcut", "ايقونه"), "say": "اختصار", "run": "shortcut"},
+
+    {"key": "space", "group": "بتمسح أو بتنقل", "label": "فضّي المساحة",
+     "desc": "أفضّي الأماكن الآمنة على القرص C بعد ما أوريك الحجم", "kind": "destructive",
+     "keys": ("فضي", "فضا", "مساحه", "مساحة", "جيجا", "نضف", "نظف", "كاش", "تمب", "temp",
+              "space", "فاضي", "زحمه", "مليان"), "say": "فضي مساحة", "run": "ask"},
+    {"key": "bin", "group": "بتمسح أو بتنقل", "label": "سلة المحذوفات",
+     "desc": "أفضّي السلة بعد ما أوريك حجمها", "kind": "destructive",
+     "keys": ("السله", "سله", "المحذوفات", "recycle", "bin"), "say": "شيل السلة", "run": "ask"},
+    {"key": "migrate", "group": "بتمسح أو بتنقل", "label": "انقل التنزيلات",
+     "desc": "أنقل الفيديوهات والتنزيلات للقرص B وأتحقق من كل ملف", "kind": "destructive",
+     "keys": ("انقل", "نقل", "هات من", "فيديوهات", "فيديو", "تنزيلات", "downloads"),
+     "say": "انقل الفيديوهات والتنزيلات", "run": "ask"},
+    {"key": "relocate", "group": "بتمسح أو بتنقل", "label": "انقل الأداة",
+     "desc": "أنقل حارس نفسه للقرص B وأظبط الاختصار", "kind": "destructive",
+     "keys": ("انقل نفسك", "نقل نفسك", "حول نفسك"), "say": "انقل نفسك", "run": "ask"},
+    {"key": "stop", "group": "المساحة والإعدادات", "label": "وقف الفحص التلقائي",
+     "desc": "أوقف الفحص كل 30 دقيقة والمؤشر", "kind": "destructive",
+     "keys": ("وقف", "هود", "اقفل", "اطفي", "ايقاف", "stop"), "say": "وقف", "run": "ask"},
 ]
+
+ACTION_GROUPS = ("الحالة والتقارير", "المساحة والإعدادات", "بتمسح أو بتنقل")
+ACTION_COLS = 4
+DESTRUCTIVE_GROUP = "بتمسح أو بتنقل"
+
+
+def action_by_key(key):
+    for act in HARIS_ACTIONS:
+        if act["key"] == key:
+            return act
+    return None
+
+
+def _action_kind(key):
+    act = action_by_key(key)
+    return act["kind"] if act else "safe"
 
 
 def classify_request(text):
-    """بيرجع (الاسم، الشرح) أو (None، None) — ومابيخمنش أبدًا في حاجة بتتمسح."""
+    """بيرجع (اسم الأمر، شرحه) أو (None، None) — ومابيخمنش أبدًا في حاجة بتتمسح."""
     norm = _norm_ar(text)
     if not norm:
         return None, None
     best = None
-    for name, keys, kind, desc in ASK_INTENTS:
-        for key in keys:
-            if _norm_ar(key) in norm:
-                score = len(key)
+    for act in HARIS_ACTIONS:
+        for key in act["keys"]:
+            k = _norm_ar(key)
+            if k and k in norm:
+                score = len(k)
                 if best is None or score > best[0]:
-                    best = (score, name, kind, desc)
+                    best = (score, act["key"], act["desc"])
     if not best:
         return None, None
-    return best[1], best[3]
+    return best[1], best[2]
 
 
 UPDATE_FILES = ("haris.py", "ask.bat", "haris.bat", "space.bat", "README.md")
@@ -2857,10 +2924,210 @@ def update_line():
 
 
 def _ask_help_ar():
+    """لما مايفهمش: خمس حاجات بس، وباب للباقي."""
+    safe = [a for a in HARIS_ACTIONS if a["kind"] == "safe"][:5]
     lines = ["مش فاهم الطلب ده، ومش هخمن في حاجة بتتمسح.", "أقدر أعمل الحاجات دي:"]
-    for _name, _keys, _kind, desc in ASK_INTENTS:
-        lines.append("- %s" % desc)
-    lines.append("اكتبها زي ما هي، أو استخدم الأوامر: haris space / migrate / report / status")
+    for act in safe:
+        lines.append("- %s: %s" % (act["label"], act["desc"]))
+    lines.append("وفيه كمان %d حاجة تانية — اكتب «المساعدة» تشوفهم كلهم."
+                 % max(0, len(HARIS_ACTIONS) - len(safe)))
+    return "\n".join(lines)
+
+
+def _ask_help_full_ar():
+    lines = ["دي كل حاجة حارس بيعرفها:"]
+    for group in ACTION_GROUPS:
+        lines.append("")
+        lines.append(group + ":")
+        for act in HARIS_ACTIONS:
+            if act["group"] != group:
+                continue
+            mark = " (بتمسح/بتنقل)" if act["kind"] == "destructive" else ""
+            lines.append("- %s%s — %s" % (act["label"], mark, act["desc"]))
+    lines.append("")
+    lines.append("أي حاجة بتمسح أو بتنقل، هسألك تأكيد الأول وأوريك الحجم والعدد.")
+    return "\n".join(lines)
+
+
+def _short_cmd(cmd, limit=80):
+    """مسار مختصر من سطر تشغيل طويل."""
+    c = (cmd or "").strip()
+    if c.startswith('"') and '"' in c[1:]:
+        c = c[1:c.index('"', 1)]
+    else:
+        c = c.split(" /")[0].split(" -")[0].strip()
+    return c if len(c) <= limit else c[:40] + "..." + c[-30:]
+
+
+def startup_entries_full():
+    """كل اللي بيقوم مع ويندوز من غير فلترة، وكل عنصر معاه علامة لو تبع مايكروسوفت."""
+    items = []
+    if not IS_WINDOWS:
+        return items
+    try:
+        import winreg
+    except Exception:
+        return items
+    bases = [
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKCU Run"),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKLM Run"),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run", "HKLM Run 32"),
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\RunOnce", "HKCU RunOnce"),
+    ]
+    for hive, path, label in bases:
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(hive, path, 0, winreg.KEY_READ | view) as k:
+                    i = 0
+                    while True:
+                        try:
+                            name, val, _t = winreg.EnumValue(k, i)
+                        except OSError:
+                            break
+                        items.append({"source": label, "name": str(name),
+                                      "command": str(val)[:300],
+                                      "vendor": vendor_owned(name, str(val))})
+                        i += 1
+            except Exception:
+                continue
+    for folder, label in ((os.path.join(os.environ.get("APPDATA", ""),
+                                        r"Microsoft\Windows\Start Menu\Programs\Startup"), "Startup (user)"),
+                          (os.path.join(os.environ.get("PROGRAMDATA", ""),
+                                        r"Microsoft\Windows\Start Menu\Programs\Startup"), "Startup (all users)")):
+        try:
+            if folder and os.path.isdir(folder):
+                for entry in os.listdir(folder):
+                    if entry.lower().endswith((".lnk", ".url", ".cmd", ".bat", ".exe")):
+                        items.append({"source": label, "name": entry,
+                                      "command": os.path.join(folder, entry),
+                                      "vendor": vendor_owned(entry)})
+        except Exception:
+            continue
+    seen, uniq = set(), []
+    for it in items:
+        key = (it["source"], it["name"].lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(it)
+    return uniq
+
+
+def top_processes_cpu(top=5):
+    """أعلى العمليات في المعالج — من غير PowerShell (wmic، وبعده مفيش)."""
+    if not IS_WINDOWS:
+        return []
+    ok, out, _err = run_cmd(["wmic", "path", "Win32_PerfFormattedData_PerfProc_Process",
+                             "get", "Name,PercentProcessorTime", "/format:csv"], timeout=25)
+    if not ok or not out.strip():
+        return []
+    merged = {}
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        name = re.sub(r"#\d+$", "", parts[1])
+        if not name or name.lower() in ("name", "idle", "_total"):
+            continue
+        try:
+            pct = int(parts[2])
+        except Exception:
+            continue
+        merged[name] = merged.get(name, 0) + pct
+    rows = [{"name": k, "cpu": v} for k, v in merged.items() if v > 0]
+    rows.sort(key=lambda r: -r["cpu"])
+    return rows[:top]
+
+
+def haris_running():
+    """نسخ حارس التانية الشغالة دلوقتي (مش النسخة دي)."""
+    me = str(os.getpid())
+    rows = []
+    for p in (probe_commandlines() or []):
+        cmd = (p.get("command") or "").lower()
+        if "haris.py" not in cmd or str(p.get("pid")) == me:
+            continue
+        rows.append(p)
+    return rows
+
+
+def watch_task_state():
+    """مهمة الفحص التلقائي متسجلة؟ True/False/None (مقدرتش أتحقق)."""
+    if not IS_WINDOWS:
+        return None
+    ok, out, _err = run_cmd(["schtasks", "/query", "/tn", TASK_WATCH, "/fo", "list"], timeout=20)
+    return bool(ok and out.strip())
+
+
+def _startup_full_ar():
+    items = startup_entries_full()
+    if not items:
+        return "مفيش حاجة مسجلة تقوم مع ويندوز — لا في الريجستري ولا في فولدر Startup."
+    mine = [i for i in items if not i.get("vendor")]
+    ms = [i for i in items if i.get("vendor")]
+    out = ["اللي بيقوم مع ويندوز: %d عنصر، منهم %d مش تبع مايكروسوفت:" % (len(items), len(mine))]
+    for it in mine[:10]:
+        out.append("- %s" % it["name"])
+        out.append("  %s" % _short_cmd(it["command"]))
+    if len(mine) > 10:
+        out.append("وفيه %d كمان — اكتب «البرامج اللي بتقوم مع ويندوز» تاني بعد التقرير." % (len(mine) - 10))
+    if ms:
+        out.append("و%d عنصر تبع مايكروسوفت/جوجل (اتسابوا عشان الضجة تبان):" % len(ms))
+        out.append("- " + "، ".join(i["name"] for i in ms[:8]))
+    return "\n".join(out)
+
+
+def _procs_ar():
+    cpu = top_processes_cpu(5)
+    _meta, mem = probe_processes(top=5)
+    lines = []
+    if cpu:
+        lines.append("أكتر حاجة بتاكل معالج دلوقتي:")
+        for r in cpu:
+            lines.append("- %s: %d%%" % (r["name"], r["cpu"]))
+    if mem:
+        lines.append("أكتر حاجة واخدة رام:")
+        for r in mem:
+            lines.append("- %s: %s" % (r["name"], fmt_mb((r.get("mem_kb") or 0) * 1024)))
+    if not cpu and not mem:
+        return "مقدرتش أقرا قايمة العمليات على الجهاز ده دلوقتي."
+    if not cpu:
+        lines.insert(0, "(مقدرتش أقرا نسب المعالج هنا، فالترتيب بالرام بس.)")
+    return "\n".join(lines)
+
+
+def _selfrun_ar():
+    live = haris_running()
+    if live:
+        lines = ["أيوه — فيه %d نسخة من حارس شغالة دلوقتي (PID %s)."
+                 % (len(live), "، ".join(str(p.get("pid")) for p in live[:4]))]
+    else:
+        lines = ["لأ — حارس مش شغال في الخلفية. مافيش نسخة قاعدة مستنية حاجة."]
+    task = watch_task_state()
+    if task is True:
+        lines.append("المتسجل بس مهمة الفحص التلقائي: بتصحى كل 30 دقيقة، تاخد قراية، وتقفل.")
+    elif task is False:
+        lines.append("ومفيش مهمة فحص تلقائي متسجلة، يعني مافيش حاجة بتصحى لوحدها.")
+    else:
+        lines.append("ومقدرتش أتأكد من مهمة الفحص التلقائي في اللحظة دي.")
+    return "\n".join(lines)
+
+
+def _noise_ar():
+    items = [i for i in startup_entries_full() if not i.get("vendor")]
+    lines = []
+    if items:
+        lines.append("حاجات بتقوم مع ويندوز وانت مش محتاجها (%d):" % len(items))
+        for it in items[:8]:
+            lines.append("- %s" % it["name"])
+        if len(items) > 8:
+            lines.append("وفيه %d كمان — كارت «بيقوم مع ويندوز» بيوريهم كلهم." % (len(items) - 8))
+    else:
+        lines.append("مفيش برنامج غريب متسجل يقوم مع ويندوز.")
+    lines.append("")
+    lines.append(_procs_ar())
+    lines.append("")
+    lines.append(_selfrun_ar())
     return "\n".join(lines)
 
 
@@ -2966,8 +3233,25 @@ def _ask_safe(intent, cfg, log, conn):
     if intent == "status":
         return cmd_status(cfg, conn)
     if intent == "startup":
-        print(_startup_list_ar(conn))
+        text = _startup_full_ar()
+        if not startup_entries_full():
+            text = _startup_list_ar(conn)
+        print(text)
         return 0
+    if intent == "procs":
+        print(_procs_ar())
+        return 0
+    if intent == "noise":
+        print(_noise_ar())
+        return 0
+    if intent == "selfrun":
+        print(_selfrun_ar())
+        return 0
+    if intent == "help":
+        print(_ask_help_full_ar())
+        return 0
+    if intent == "space_check":
+        return cmd_space(cfg, log, clean=False)
     if intent == "update":
         print("سطر واحد يجيب آخر نسخة (وبينسخ كل ملفات الأداة، مش haris.py بس):")
         print(update_line())
@@ -3043,8 +3327,42 @@ def desktop_folder():
     return os.path.join(os.path.expanduser("~"), "Desktop")
 
 
+def _shortcut_vbs(lnk, pyw, script, workdir, ico):
+    """نص VBS صغير بيعمل الاختصار من غير PowerShell خالص."""
+    return "\r\n".join([
+        'Set W = CreateObject("WScript.Shell")',
+        'Set S = W.CreateShortcut("%s")' % lnk,
+        'S.TargetPath = "%s"' % _p(pyw),
+        'S.Arguments = """%s""" & " gui"' % _p(script),
+        'S.WorkingDirectory = "%s"' % _p(workdir),
+        'S.IconLocation = "%s"' % _p(ico),
+        "S.WindowStyle = 1",
+        'S.Description = "Haris"',
+        "S.Save",
+        "WScript.Echo S.FullName",
+    ])
+
+
+def _run_vbs(text):
+    """بيشغل VBS بـ cscript. بيرجع (تم؟، الرسالة)."""
+    tmp = Path(os.environ.get("TEMP") or "/tmp") / "haris-shortcut.vbs"
+    try:
+        tmp.write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))   # UTF-16 مع BOM — cscript بيقراه صح
+    except Exception as exc:
+        return False, "could not write the helper: %s" % exc
+    try:
+        ok, out, err = run_cmd(["cscript", "//nologo", _p(tmp)], timeout=60)
+    finally:
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+    return ok, ((out or "") + (err or "")).strip()
+
+
 def create_shortcut():
-    """اختصار على الديسكتوب بيفتح الواجهة من غير أي نافذة كونسول."""
+    """اختصار على الديسكتوب بيفتح الواجهة من غير أي نافذة كونسول.
+    من غير PowerShell: VBS صغير + pythonw."""
     pyw = Path(sys.executable).with_name("pythonw.exe")
     if not pyw.exists():
         pyw = Path(sys.executable)
@@ -3052,42 +3370,62 @@ def create_shortcut():
     ico = ROOT / ICON_NAME
     write_icon(ico)
     desktop = desktop_folder()
+    try:
+        os.makedirs(desktop, exist_ok=True)
+    except Exception:
+        desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+        try:
+            os.makedirs(desktop, exist_ok=True)
+        except Exception:
+            pass
     lnk = os.path.join(desktop, "حارس.lnk")
-    ps = "\r\n".join([
-        "$W = New-Object -ComObject WScript.Shell",
-        '$S = $W.CreateShortcut("%s")' % lnk.replace('"', "'"),
-        '$S.TargetPath = "%s"' % _p(pyw).replace('"', "'"),
-        '$S.Arguments = \'"%s" gui\'' % _p(script).replace('"', "'"),
-        '$S.WorkingDirectory = "%s"' % _p(ROOT).replace('"', "'"),
-        '$S.IconLocation = "%s"' % _p(ico).replace('"', "'"),
-        "$S.WindowStyle = 1",
-        '$S.Description = "Haris"',
-        "$S.Save()",
-        "Write-Output $S.FullName",
-    ])
-    tmp = Path(os.environ.get("TEMP") or "/tmp") / "haris-shortcut.ps1"
+    ok, out = _run_vbs(_shortcut_vbs(lnk, pyw, script, ROOT, ico))
+    if ok and os.path.exists(lnk):
+        return lnk, out
+    # لو الاختصار فشل لأي سبب: ملف VBS على الديسكتوب بيفتح النافذة من غير كونسول
+    fallback = os.path.join(desktop, "حارس.vbs")
     try:
-        tmp.write_bytes(("\ufeff" + ps).encode("utf-8"))
-    except Exception:
-        return None, "could not write the script"
-    ok, out = _ps('-ExecutionPolicy Bypass -File "%s"' % _p(tmp))
-    try:
-        tmp.unlink()
-    except Exception:
-        pass
-    if not ok:
-        return None, out[:200]
-    return lnk, out.strip()
+        body = "\r\n".join([
+            'Set W = CreateObject("WScript.Shell")',
+            'W.Run """%s"" ""%s"" gui", 0, False' % (_p(pyw), _p(script)),
+        ])
+        Path(fallback).write_bytes(b"\xff\xfe" + body.encode("utf-16-le"))
+        return fallback, "shortcut failed: %s" % (out or "unknown")
+    except Exception as exc:
+        return None, "%s / %s" % (out or "unknown", exc)
 
 
-def cmd_shortcut(cfg, log):
+def open_window():
+    """بيفتح النافذة على طول من غير كونسول."""
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    if not pyw.exists():
+        pyw = Path(sys.executable)
+    try:
+        subprocess.Popen([_p(pyw), _p(Path(__file__).resolve()), "gui"],
+                         creationflags=CREATE_NO_WINDOW if IS_WINDOWS else 0)
+        return True
+    except Exception:
+        return False
+
+
+def cmd_shortcut(cfg, log, open_now=False):
     lnk, detail = create_shortcut()
     if not lnk:
-        print("MISMATCH could not create the desktop shortcut: %s" % detail)
-        print("You can still open the window with: python haris.py gui")
+        print("مش قادر أعمل الاختصار، ومش هسيبك من غير حل: افتح النافذة بالأمر ده")
+        print('  "%s" "%s" gui' % (_p(sys.executable), _p(Path(__file__).resolve())))
+        print("Could not create the desktop shortcut (%s)." % (detail or "unknown reason"))
         return 1
-    print("OK       desktop shortcut: %s" % lnk)
+    if lnk.lower().endswith(".vbs"):
+        print("OK       desktop launcher: %s" % lnk)
+        print("         (the .lnk shortcut could not be created, so this file does the same job)")
+    else:
+        print("OK       desktop shortcut: %s" % lnk)
     print("Double-click it to open the window. No console window appears.")
+    if open_now:
+        if open_window():
+            print("Opening the window now...")
+        else:
+            print("Could not start the window from here - double-click the desktop icon instead.")
     return 0
 
 
@@ -3134,9 +3472,83 @@ def self_update(cfg, log, progress=None):
     return (not failed), msg
 
 
+# ---------------------------------------------------------------- شكل النافذة
+# كل ألوان النافذة هنا. لون واحد للتمييز (accent) بيتستخدم في زرار التنفيذ
+# وفي نقطة الحالة بس؛ والحاجات اللي بتمسح أو بتنقل ليها لون تحذير لوحدها.
+UI = {
+    "bg": "#0d1117",
+    "panel": "#161b22",
+    "panel_hi": "#232c37",
+    "line": "#2b3440",
+    "text": "#e8eef5",
+    "dim": "#8b949e",
+    "accent": "#2f81f7",
+    "accent_hi": "#4b93f8",
+    "on_accent": "#ffffff",
+    "warn": "#e3913f",
+}
+UI_START_SIZE = (900, 720)
+UI_MIN_SIZE = (820, 640)
+UI_PAD = 14
+GUI_STATE_PATH = DATA_DIR / "gui.json"
+
+
+def gui_geometry_load(path=None):
+    """آخر حجم ومكان محفوظين للنافذة، لو منطقيين."""
+    p = Path(path) if path else GUI_STATE_PATH
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        w, h = int(d.get("w") or 0), int(d.get("h") or 0)
+        x, y = int(d.get("x") or 0), int(d.get("y") or 0)
+    except Exception:
+        return None
+    if w < UI_MIN_SIZE[0] or h < UI_MIN_SIZE[1]:
+        return None
+    return "%dx%d+%d+%d" % (w, h, max(0, x), max(0, y))
+
+
+def gui_geometry_save(geo, path=None):
+    """يحفظ حجم/مكان النافذة. بيرجع True لو اتحفظ فعلًا."""
+    m = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", str(geo or "").strip())
+    if not m:
+        return False
+    p = Path(path) if path else GUI_STATE_PATH
+    try:
+        w, h, x, y = (int(v) for v in m.groups())
+        if w < 200 or h < 200:
+            return False
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"w": w, "h": h, "x": x, "y": y}), encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def _size_of(geo):
+    """(عرض، ارتفاع، س، ص) من نص geometry، أو None."""
+    m = re.match(r"^(\d+)x(\d+)(?:\+(-?\d+)\+(-?\d+))?$", str(geo or "").strip())
+    if not m:
+        return None
+    w, h, x, y = m.groups()
+    return (int(w), int(h), int(x or 0), int(y or 0))
+
+
+def start_geometry(screen_w=None, screen_h=None, saved=None):
+    """حجم النافذة الأول: المحفوظ لو موجود، ومتقصوص على مقاس الشاشة اللي قدامنا."""
+    w, h = UI_START_SIZE
+    if isinstance(screen_w, int) and screen_w > 400:
+        w = min(w, max(640, screen_w - 100))
+    if isinstance(screen_h, int) and screen_h > 400:
+        h = min(h, max(560, screen_h - 90))
+    size = _size_of(saved)
+    if size:
+        w, h = min(size[0], w), min(size[1], h)
+        return "%dx%d+%d+%d" % (w, h, max(0, size[2]), max(0, size[3]))
+    return "%dx%d" % (w, h)
+
+
 class HarisApp:
-    """نافذة صغيرة: أزرار للأوامر، وصندوق كلام بالعربي، ومكان للنتيجة.
-    كل زرار بينادي نفس الكود اللي الكونسول بيناديه."""
+    """نافذة حارس: كل أمر عنده كارت، والكونسول شغال زي ما هو."""
 
     def __init__(self, tk, messagebox, cfg, log):
         self.tk = tk
@@ -3144,45 +3556,231 @@ class HarisApp:
         self.cfg = cfg
         self.log = log
         self.busy = False
-        self.sync = False          # في الاختبار بس: من غير threads
+        self.sync = False
+        self.cards = []
         self.root = tk.Tk()
         self.root.title(APP_TITLE)
-        self.root.geometry("820x600")
         try:
-            self.root.configure(bg="#f7f7f5")
+            self.root.configure(bg=UI["bg"])
         except Exception:
             pass
-        head = tk.Label(self.root, text="حارس", font=("Segoe UI", 16, "bold"), anchor="e")
-        head.pack(fill="x", padx=12, pady=(10, 0))
-        self.stamp = tk.Label(self.root, text="النسخة: %s" % build_stamp(), anchor="e",
-                              font=("Segoe UI", 9))
-        self.stamp.pack(fill="x", padx=12)
-        self.state = tk.Label(self.root, text="جاهز", anchor="e", font=("Segoe UI", 10, "bold"))
-        self.state.pack(fill="x", padx=12, pady=(6, 6))
+        try:
+            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        except Exception:
+            sw = sh = None
+        geo = start_geometry(sw, sh, gui_geometry_load())
+        try:
+            self.root.geometry(geo)
+            size = _size_of(geo) or (UI_START_SIZE[0], UI_START_SIZE[1], 0, 0)
+            self.root.minsize(min(UI_MIN_SIZE[0], size[0]), min(UI_MIN_SIZE[1], size[1]))
+        except Exception:
+            pass
+        self.family = self._pick_font()
+        self._set_icon()
+        self._styles()
+        self._build()
+        try:
+            self.root.protocol("WM_DELETE_WINDOW", self.close)
+        except Exception:
+            pass
+        self.write("اختار كارت من فوق. اللي بيمسح أو بينقل بيسألك تأكيد الأول،"
+                   " وباين لك الحجم والعدد قبل ما يعمل أي حاجة.")
 
-        bar = tk.Frame(self.root)
-        bar.pack(fill="x", padx=12)
-        for text, fn in (("الحالة", self.do_status), ("المساحة", self.do_space),
-                         ("التقرير", self.do_report), ("تحديث نفسه", self.do_update)):
-            b = tk.Button(bar, text=text, command=fn, width=12)
-            b.pack(side="right", padx=4)
+    # ---------- الشكل
+    def _pick_font(self):
+        try:
+            from tkinter import font as tkfont
+            have = set(tkfont.families(self.root))
+            for name in ("Segoe UI", "Tahoma", "Arial", "DejaVu Sans"):
+                if name in have:
+                    return name
+        except Exception:
+            pass
+        return "Tahoma"
 
-        askbar = tk.Frame(self.root)
-        askbar.pack(fill="x", padx=12, pady=(8, 4))
-        self.entry = tk.Entry(askbar, font=("Segoe UI", 12))
-        self.entry.pack(side="right", fill="x", expand=True, padx=(4, 4))
+    def _set_icon(self):
+        ico = ROOT / ICON_NAME
+        try:
+            if not ico.exists():
+                write_icon(str(ico))
+        except Exception:
+            pass
+        try:
+            if ico.exists():
+                self.root.iconbitmap(default=str(ico))
+        except Exception:
+            pass
+        if IS_WINDOWS:
+            try:
+                import ctypes
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Haris.Guard.1")
+            except Exception:
+                pass
+
+    def _styles(self):
+        ttk = None
+        try:
+            from tkinter import ttk as _ttk
+            ttk = _ttk
+        except Exception:
+            ttk = getattr(self.tk, "ttk", None)
+        self.ttk = ttk
+        if ttk is None:
+            return
+        try:
+            st = ttk.Style(self.root)
+            try:
+                st.theme_use("clam")
+            except Exception:
+                pass
+            f = self.family
+            st.configure("Card.TButton", background=UI["panel"], foreground=UI["text"],
+                         font=(f, 10), borderwidth=0, relief="flat", padding=(16, 10))
+            st.map("Card.TButton",
+                   background=[("disabled", UI["panel"]), ("pressed", UI["panel_hi"]),
+                               ("active", UI["panel_hi"])],
+                   foreground=[("disabled", UI["dim"]), ("active", UI["text"])])
+            st.configure("Accent.TButton", background=UI["accent"], foreground=UI["on_accent"],
+                         font=(f, 10, "bold"), borderwidth=0, relief="flat", padding=(18, 8))
+            st.map("Accent.TButton",
+                   background=[("disabled", UI["line"]), ("pressed", UI["accent"]),
+                               ("active", UI["accent_hi"])],
+                   foreground=[("disabled", UI["dim"]), ("active", UI["on_accent"])])
+            st.configure("H.Vertical.TScrollbar", background=UI["panel_hi"], troughcolor=UI["bg"],
+                         bordercolor=UI["bg"], arrowcolor=UI["dim"], relief="flat")
+        except Exception:
+            pass
+
+    def _build(self):
+        tk = self.tk
+        ttk = self.ttk
+        f = self.family
+        root = self.root
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(3, weight=1)
+
+        head = tk.Frame(root, bg=UI["bg"])
+        head.grid(row=0, column=0, sticky="ew", padx=UI_PAD, pady=(UI_PAD, 0))
+        head.grid_columnconfigure(0, weight=1)
+        tk.Label(head, text=APP_TITLE, bg=UI["bg"], fg=UI["text"],
+                 font=(f, 20, "bold")).grid(row=0, column=1, sticky="e")
+        self.stamp = tk.Label(head, text="النسخة: %s" % build_stamp(), bg=UI["bg"], fg=UI["dim"],
+                              font=(f, 9))
+        self.stamp.grid(row=0, column=0, sticky="w")
+
+        srow = tk.Frame(root, bg=UI["bg"])
+        srow.grid(row=1, column=0, sticky="ew", padx=UI_PAD, pady=(2, 10))
+        srow.grid_columnconfigure(0, weight=1)
+        self.dot = tk.Canvas(srow, width=10, height=10, bg=UI["bg"], highlightthickness=0, bd=0)
+        self.dot.grid(row=0, column=2, sticky="e", padx=(0, 7))
+        self._dot = self.dot.create_oval(1, 1, 9, 9, fill=UI["accent"], outline="")
+        self.state = tk.Label(srow, text="جاهز", bg=UI["bg"], fg=UI["text"], anchor="e",
+                              font=(f, 10))
+        self.state.grid(row=0, column=1, sticky="e")
+
+        cards = tk.Frame(root, bg=UI["bg"])
+        cards.grid(row=2, column=0, sticky="ew", padx=UI_PAD)
+        cards.grid_columnconfigure(0, weight=1)
+        r = 0
+        for group in ACTION_GROUPS:
+            acts = [a for a in HARIS_ACTIONS if a["group"] == group]
+            if not acts:
+                continue
+            colour = UI["warn"] if group == DESTRUCTIVE_GROUP else UI["dim"]
+            tk.Label(cards, text=group, bg=UI["bg"], fg=colour, anchor="e",
+                     font=(f, 9, "bold")).grid(row=r, column=0, sticky="ew", pady=(7, 3))
+            r += 1
+            grid = tk.Frame(cards, bg=UI["bg"])
+            grid.grid(row=r, column=0, sticky="ew")
+            r += 1
+            for c in range(ACTION_COLS):
+                grid.grid_columnconfigure(c, weight=1, uniform="card")
+            for i, act in enumerate(acts):
+                self._make_card(grid, act, i // ACTION_COLS,
+                                ACTION_COLS - 1 - (i % ACTION_COLS))
+
+        body = tk.Frame(root, bg=UI["panel"], highlightthickness=1,
+                        highlightbackground=UI["line"])
+        body.grid(row=3, column=0, sticky="nsew", padx=UI_PAD, pady=(10, 8))
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=1)
+        self.text = tk.Text(body, wrap="word", font=(f, 10), bg=UI["panel"], fg=UI["text"],
+                            insertbackground=UI["text"], relief="flat", bd=0, padx=14, pady=12,
+                            spacing1=3, spacing3=7, justify="right", highlightthickness=0,
+                            selectbackground=UI["accent"])
+        self.text.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(body, orient="vertical", command=self.text.yview,
+                           style="H.Vertical.TScrollbar")
+        sb.grid(row=0, column=1, sticky="ns")
+        try:
+            self.text.configure(yscrollcommand=sb.set)
+        except Exception:
+            pass
+
+        arow = tk.Frame(root, bg=UI["bg"])
+        arow.grid(row=4, column=0, sticky="ew", padx=UI_PAD, pady=(0, UI_PAD))
+        arow.grid_columnconfigure(1, weight=1)
+        self.go = ttk.Button(arow, text="نفّذ", command=self.do_ask, style="Accent.TButton",
+                             takefocus=0)
+        self.go.grid(row=0, column=0, sticky="w")
+        self.entry = tk.Entry(arow, font=(f, 10), justify="right", bg=UI["panel"], fg=UI["text"],
+                              insertbackground=UI["text"], relief="flat", bd=0,
+                              highlightthickness=1, highlightbackground=UI["line"],
+                              highlightcolor=UI["accent"])
+        self.entry.grid(row=0, column=1, sticky="ew", padx=(0, 10), ipady=6)
         self.entry.bind("<Return>", lambda _e: self.do_ask())
-        tk.Button(askbar, text="زر ينفّذ", command=self.do_ask, width=12).pack(side="right")
+        tk.Label(arow, text="أو اكتب طلبك", bg=UI["bg"], fg=UI["dim"],
+                 font=(f, 9)).grid(row=0, column=2, sticky="e")
 
-        body = tk.Frame(self.root)
-        body.pack(fill="both", expand=True, padx=12, pady=(4, 12))
-        self.text = tk.Text(body, wrap="word", font=("Segoe UI", 10), height=20)
-        scroll = tk.Scrollbar(body, command=self.text.yview)
-        self.text.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="left", fill="y")
-        self.text.pack(side="right", fill="both", expand=True)
-        self.write("اكتب طلبك بالعربي في الصندوق فوق واضغط «زر ينفّذ».\n"
-                   "أو اختار زرار من فوق. أي حاجة بتتمسح، هسألك تأكيد الأول.")
+    def _make_card(self, parent, act, row, col):
+        tk = self.tk
+        f = self.family
+        destructive = act["kind"] == "destructive"
+        edge = UI["warn"] if destructive else UI["line"]
+        frame = tk.Frame(parent, bg=UI["panel"], highlightthickness=1,
+                         highlightbackground=edge, highlightcolor=edge, bd=0, cursor="hand2")
+        frame.grid(row=row, column=col, sticky="nsew", padx=4, pady=4)
+        frame.grid_columnconfigure(0, weight=1)
+        title = tk.Label(frame, text=act["label"], bg=UI["panel"],
+                         fg=(UI["warn"] if destructive else UI["text"]), anchor="e",
+                         justify="right", font=(f, 11, "bold"), cursor="hand2")
+        title.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 2))
+        line = tk.Label(frame, text=act["desc"], bg=UI["panel"], fg=UI["dim"], anchor="e",
+                        justify="right", wraplength=180, font=(f, 9), cursor="hand2")
+        line.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 10))
+        parts = (frame, title, line)
+        for w in parts:
+            try:
+                w.bind("<Enter>", lambda _e, p=parts: self._hover(p, True))
+                w.bind("<Leave>", lambda _e, p=parts: self._hover(p, False))
+                w.bind("<Button-1>", lambda _e, a=act: self._do_action(a))
+            except Exception:
+                pass
+        self.cards.append({"act": act, "frame": frame, "title": title, "line": line})
+
+    def _hover(self, parts, on):
+        if self.busy:
+            return
+        bg = UI["panel_hi"] if on else UI["panel"]
+        for w in parts:
+            try:
+                w.configure(bg=bg)
+            except Exception:
+                pass
+
+    def _do_action(self, act):
+        if self.busy:
+            self.set_state("لسه شغال على اللي قبله...")
+            return
+        run = act.get("run") or "ask"
+        if run == "update":
+            self.do_update()
+            return
+        if run == "shortcut":
+            self._run_async("اختصار", lambda: cmd_shortcut(self.cfg, self.log))
+            return
+        self.write("> %s" % act["label"])
+        self._ask(act.get("say") or act["label"], assume_yes=False)
 
     # ---------- أدوات صغيرة
     def write(self, msg):
@@ -3192,31 +3790,46 @@ class HarisApp:
         except Exception:
             pass
 
-    def set_state(self, msg):
+    def set_state(self, msg, working=None):
         try:
             self.state.configure(text=msg)
         except Exception:
             pass
+        if working is None:
+            working = self.busy
+        try:
+            self.dot.itemconfigure(self._dot, fill=(UI["dim"] if working else UI["accent"]))
+        except Exception:
+            pass
+
+    def _busy_ui(self, on):
+        self.busy = bool(on)
+        for b in (self.go,):
+            try:
+                b.configure(state=("disabled" if on else "normal"))
+            except Exception:
+                pass
 
     def _run_async(self, label, fn, then=None):
         if self.busy:
             self.set_state("لسه شغال على اللي قبله...")
             return
-        self.busy = True
+        self._busy_ui(True)
         self.set_state("شغال... %s" % label)
 
         if self.sync:
             self.write(run_capture(fn))
-            self.busy = False
-            self.set_state("خلص — جاهز")
+            self._busy_ui(False)
+            self.set_state("جاهز")
             return
 
         def work():
             out = run_capture(fn)
+
             def done():
-                self.busy = False
+                self._busy_ui(False)
                 self.write(out if out.strip() else "(خلصت من غير كلام)")
-                self.set_state("خلص — جاهز")
+                self.set_state("جاهز")
                 if then:
                     then()
             try:
@@ -3226,7 +3839,7 @@ class HarisApp:
 
         threading.Thread(target=work, daemon=True).start()
 
-    # ---------- الأزرار
+    # ---------- الأوامر (نفس كود الكونسول)
     def do_status(self):
         self._run_async("الحالة", lambda: cmd_status(self.cfg))
 
@@ -3260,17 +3873,10 @@ class HarisApp:
         self._ask(text, assume_yes=False)
 
     def _ask(self, text, assume_yes):
-        def job():
-            return cmd_ask(self.cfg, self.log, text, assume_yes=assume_yes)
-
-        def after_first():
-            # لو محتاج تأكيد، الكود بيرجع 3 — بنسأله هنا بدل الكونسول
-            pass
-
         if self.busy:
             self.set_state("لسه شغال على اللي قبله...")
             return
-        self.busy = True
+        self._busy_ui(True)
         self.set_state("شغال...")
 
         if self.sync:
@@ -3282,7 +3888,7 @@ class HarisApp:
                     print("FAILED: %s: %s" % (type(exc).__name__, exc))
                     code = 1
             out = buf.getvalue()
-            self.busy = False
+            self._busy_ui(False)
             self.write(out if out.strip() else "(خلصت من غير كلام)")
             if code == 3:
                 yes = self.messagebox.askyesno("تأكيد", out.strip()[:1200] or "أنفذ الطلب؟")
@@ -3290,7 +3896,7 @@ class HarisApp:
                     self._ask(text, assume_yes=True)
                 else:
                     self.write("مفيش حاجة اتعملت.")
-            self.set_state("خلص — جاهز")
+            self.set_state("جاهز")
             return
 
         def work():
@@ -3304,7 +3910,7 @@ class HarisApp:
             out = buf.getvalue()
 
             def done():
-                self.busy = False
+                self._busy_ui(False)
                 self.write(out if out.strip() else "(خلصت من غير كلام)")
                 if code == 3:
                     try:
@@ -3317,7 +3923,7 @@ class HarisApp:
                         self.write("مفيش حاجة اتعملت.")
                         self.set_state("جاهز")
                     return
-                self.set_state("خلص — جاهز")
+                self.set_state("جاهز")
             try:
                 self.root.after(0, done)
             except Exception:
@@ -3325,8 +3931,24 @@ class HarisApp:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def close(self):
+        try:
+            gui_geometry_save(self.root.winfo_geometry())
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
     def run(self):
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            try:
+                gui_geometry_save(self.root.winfo_geometry())
+            except Exception:
+                pass
 
 
 def _gui_modules():
@@ -3377,7 +3999,7 @@ def cmd_ask(cfg, log, text, assume_yes=False):
         print(_ask_help_ar())
         return 0
     conn = connect()
-    kind = next(k for n, _kw, k, _d in ASK_INTENTS if n == intent)
+    kind = _action_kind(intent)
     if kind != "destructive":
         print("تمام — %s." % desc)
         return _ask_safe(intent, cfg, log, conn)
@@ -4112,6 +4734,8 @@ def cmd_self_test(cfg=None, log=None):
                 return None
             def after(self, _ms, fn):
                 return fn()
+            def winfo_geometry(self):
+                return "900x700+120+60"
 
         class _StubTkModule:
             Tk = _Stub
@@ -4122,6 +4746,8 @@ def cmd_self_test(cfg=None, log=None):
             Text = _Stub
             Scrollbar = _Stub
             StringVar = _Stub
+            Canvas = _Stub
+            ttk = type("_StubTTK", (), {"Style": _Stub, "Button": _Stub, "Scrollbar": _Stub})
 
         class _StubMsg:
             answer = False
@@ -4152,24 +4778,83 @@ def cmd_self_test(cfg=None, log=None):
         app.do_ask()
         check("a destructive request asks first and does nothing on no",
               "مفيش حاجة اتعملت" in app.text.text[before:], app.text.text[before:][-80:])
+        check("the window builds one card for every action",
+              len(app.cards) == len(HARIS_ACTIONS), "%d/%d" % (len(app.cards), len(HARIS_ACTIONS)))
+        check("the execute button is the only accent block",
+              app.go.opts.get("style") == "Accent.TButton")
+        check("the output area is right-aligned with room to breathe",
+              app.text.opts.get("justify") == "right" and app.text.opts.get("spacing3"),
+              str(app.text.opts.get("justify")))
+        check("the window uses an Arabic-capable font",
+              app.family in ("Segoe UI", "Tahoma", "Arial", "DejaVu Sans"), app.family)
         check("the update button is wired to the real updater", callable(app.do_update))
         check("every tool file the updater copies exists in the repo",
               all((ROOT / n).exists() or n == "README.md" for n in UPDATE_FILES), str(UPDATE_FILES))
     except Exception as exc:
         check("the window", False, repr(exc))
 
+    # الاختصار: VBS من غير PowerShell، ومسار الهدف هو pythonw + السكربت + gui
+    vbs = _shortcut_vbs(r"C:/Users/x/Desktop/حارس.lnk", r"C:/py/pythonw.exe",
+                        r"C:/Users/x/haris/haris.py", r"C:/Users/x/haris", r"C:/Users/x/haris/haris.ico")
+    check("the shortcut helper is plain VBS with no PowerShell in it",
+          "CreateShortcut" in vbs and "powershell" not in vbs.lower() and "ExecutionPolicy" not in vbs, vbs[:60])
+    check("the shortcut points at pythonw with the script and gui",
+          "pythonw.exe" in vbs and "haris.py" in vbs and "gui" in vbs)
+    check("the shortcut carries the generated icon", "haris.ico" in vbs)
+
     # الطلبات بالعربي: بيفهم اللي يعرفه، ومابيخمنش في اللي ميعرفهوش
     for text, want in (("فضي مساحة", "space"), ("فضّي المساحة", "space"), ("نضّف الجهاز", "space"),
                        ("انقل الفيديوهات الكبيرة", "migrate"), ("شيل السلة", "bin"),
                        ("التقرير", "report"), ("الأرقام", "report"), ("وقف", "stop"),
                        ("حدث نفسك", "update"), ("البرامج اللي بتقوم مع ويندوز", "startup"),
-                       ("انقل نفسك", "relocate"), ("اخر فحص", "status")):
+                       ("انقل نفسك", "relocate"), ("اخر فحص", "status"),
+                       ("فيه حاجة شغالة بلا سبب في الخلفية؟", "noise"),
+                       ("ايه اللي بيقوم مع ويندوز", "startup"),
+                       ("ايه اللي بياكل الرام", "procs"),
+                       ("هو حارس شغال في الخلفية", "selfrun"),
+                       ("المساعدة", "help"), ("what runs at startup", "startup"),
+                       ("افحص المساحة", "space_check")):
         got, _d = classify_request(text)
         check("understands: %s" % text, got == want, "%s != %s" % (got, want))
     for text in ("امسح الديسكتوب", "ازاي اطبخ مكرونة", "", "hello"):
         got, _d = classify_request(text)
         check("refuses to guess at: %s" % (text or "(empty)"), got is None, str(got))
     check("an unknown request does not run anything", cmd_ask({"space": {}}, None, "امسح كل حاجة") == 0)
+
+    # الكروت: القايمة هي مصدر النافذة، وكل كارت بيرجع لنفسه
+    wrong = [a["key"] for a in HARIS_ACTIONS if classify_request(a["say"])[0] != a["key"]]
+    check("every card's phrase routes back to that same card", not wrong, str(wrong))
+    check("every card has a runner and one line saying what it does",
+          all(a.get("run") in ("ask", "update", "shortcut") and a.get("desc") and a.get("label")
+              for a in HARIS_ACTIONS))
+    check("the destructive cards sit in their own marked group",
+          bool([a for a in HARIS_ACTIONS if a["group"] == DESTRUCTIVE_GROUP])
+          and all(a["kind"] == "destructive" for a in HARIS_ACTIONS if a["group"] == DESTRUCTIVE_GROUP)
+          and DESTRUCTIVE_GROUP in ACTION_GROUPS)
+    check("every card has its own key", len(HARIS_ACTIONS) == len({a["key"] for a in HARIS_ACTIONS}))
+    try:
+        import tempfile as _tf5
+        _gp = os.path.join(_tf5.mkdtemp(), "gui.json")
+        check("the window remembers its size and place",
+              gui_geometry_save("980x720+120+60", _gp) and gui_geometry_load(_gp) == "980x720+120+60",
+              str(gui_geometry_load(_gp)))
+        check("a nonsense geometry is not remembered", gui_geometry_save("oops", _gp) is False)
+        check("a window smaller than the minimum is not restored",
+              gui_geometry_save("300x200+10+10", _gp) and gui_geometry_load(_gp) is None)
+    except Exception as exc:
+        check("the window remembers its size and place", False, repr(exc))
+    check("the window starts at its designed size on a big screen",
+          start_geometry(None, None) == "%dx%d" % UI_START_SIZE, start_geometry(None, None))
+    check("a small laptop screen gets a window that fits it",
+          _size_of(start_geometry(1366, 768))[1] <= 700, start_geometry(1366, 768))
+    check("a saved size is kept but never bigger than the screen",
+          start_geometry(1366, 768, "1400x1200+40+40").startswith("900x678"),
+          start_geometry(1366, 768, "1400x1200+40+40"))
+    check("the palette is dark with one accent, not stock grey",
+          int(UI["bg"][1:3], 16) < 40 and int(UI["text"][1:3], 16) > 200 and UI["accent"] != UI["bg"],
+          UI["bg"])
+    check("the fallback lists five things and points at المساعدة",
+          _ask_help_ar().count("\n- ") <= 5 and "المساعدة" in _ask_help_ar(), _ask_help_ar()[-70:])
 
     # النقل لـ B: محتوى الفولدر — بيتحقق، ومابيغطيش، ومابيمسحش اللي مش متحقق
     try:
@@ -4351,7 +5036,7 @@ def _dispatch(cmd, argv, cfg, log):
     if cmd == "gui":
         return cmd_gui(cfg, log)
     if cmd == "shortcut":
-        return cmd_shortcut(cfg, log)
+        return cmd_shortcut(cfg, log, open_now=("--open" in argv))
     if cmd == "update":
         ok, msg = self_update(cfg, log, progress=lambda m: print(m))
         print(msg)
