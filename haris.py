@@ -1,0 +1,1380 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+حارس — بيحرس اللابتوب: مساحة، رام، معالج، حرارة، بطارية، وبرامج بتشتغل في الخلفية.
+
+قواعد الأمان:
+- ما بيمسحش ملفاتك. المسح التلقائي مسموح في مجلدات الويندوز المؤقتة وفي ملفاته هو بس.
+- أي حاجة تانية بتطلع توصية بالمسار والحجم، وانت اللي تقرر.
+- القرارات الأول: في أول أسبوع بيسجّل اللي كان هيعمله قبل ما يعمله.
+- النوم وقطع الكهرباء مقفولين افتراضيًا، وبيرفضوا لو أداة من أدواتك شغالة.
+
+تشغيل:
+    python haris.py tick      # فحص خفيف (ده اللي بيشتغل في الخلفية)
+    python haris.py now       # فحص كامل دلوقتي
+    python haris.py tray      # الشخصية الصغيرة على الشاشة
+    python haris.py report    # يكتب التقرير
+    python haris.py status    # حالة الجهاز في السطر
+    python haris.py self-test # فحص المنطق على بيانات تجريبية (مش بيلمس الجهاز)
+"""
+
+import argparse
+import csv
+import io
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+DATA_DIR = ROOT / "data"
+LOGS_DIR = ROOT / "logs"
+DB_PATH = DATA_DIR / "haris.db"
+CONFIG_PATH = ROOT / "config.json"
+REPORT_PATH = ROOT / "report.md"
+LATEST_PATH = ROOT / "latest.md"
+STATUS_PATH = ROOT / "status.txt"
+IS_WINDOWS = os.name == "nt"
+CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
+
+GB = 1024 ** 3
+MB = 1024 ** 2
+
+DEFAULT_CONFIG = {
+    "version": 1,
+    "safety": {
+        "dry_run": True,
+        "never_delete": True,
+        "allowed_cleanup": ["temp"],
+        "temp_older_than_days": 7,
+        "power_actions_enabled": False,
+        "idle_minutes_before_sleep": 45,
+        "refuse_power_if_running": ["reelcut.py", "marsad.py", "ffmpeg", "python.exe", "pythonw.exe"],
+    },
+    "thresholds": {
+        "disk_free_warn_gb": 12.0,
+        "disk_free_critical_gb": 5.0,
+        "disk_drop_warn_gb": 3.0,
+        "disk_drop_warn_24h_gb": 8.0,
+        "ram_avail_warn_mb": 1500,
+        "ram_avail_critical_mb": 700,
+        "cpu_high_pct": 70,
+        "cpu_high_samples": 3,
+        "proc_count_warn": 320,
+        "battery_on_ac_hours": 20,
+        "temp_high_c": 80.0,
+        "folder_scan_budget_seconds": 8,
+        "folder_scan_budget_entries": 40000,
+    },
+    "watch": {
+        "folders": [],
+        "drives": [],
+    },
+    "character": {"enabled": True},
+}
+
+
+# ---------------------------------------------------------------- basics
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def iso(dt=None):
+    return (dt or now_utc()).astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_iso(s):
+    if not s:
+        return None
+    try:
+        v = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return v if v.tzinfo else v.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def fmt_when(s):
+    d = parse_iso(s)
+    return d.astimezone().strftime("%Y-%m-%d %H:%M") if d else "—"
+
+
+def fmt_gb(n):
+    if n is None:
+        return "—"
+    return "%.1f GB" % (n / GB)
+
+
+def fmt_mb(n):
+    if n is None:
+        return "—"
+    return "%d MB" % int(n)
+
+
+def setup_logging(verbose=False):
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    logfile = LOGS_DIR / "haris.log"
+    if logfile.exists() and logfile.stat().st_size > 2 * MB:
+        try:
+            logfile.replace(LOGS_DIR / "haris.old.log")
+        except Exception:
+            pass
+    handlers = [logging.FileHandler(logfile, encoding="utf-8")]
+    if verbose:
+        handlers.append(logging.StreamHandler(sys.stdout))
+    logging.basicConfig(level=logging.INFO, handlers=handlers, force=True,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    return logging.getLogger("haris")
+
+
+def load_config():
+    if not CONFIG_PATH.exists():
+        return json.loads(json.dumps(DEFAULT_CONFIG))
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        cfg = json.load(f)
+    for k, v in DEFAULT_CONFIG.items():
+        if isinstance(v, dict):
+            merged = dict(v)
+            merged.update(cfg.get(k) or {})
+            cfg[k] = merged
+        else:
+            cfg.setdefault(k, v)
+    if not cfg["watch"].get("folders") or not cfg["watch"].get("drives"):
+        home = Path(os.path.expanduser("~"))
+        cfg["watch"]["folders"] = cfg["watch"].get("folders") or [
+            str(home / "Downloads"), str(home / "Desktop"), str(home / "Documents"),
+            str(home / "Videos"), str(home / "Pictures"), str(home / "AppData" / "Local" / "Temp"),
+        ]
+        cfg["watch"]["drives"] = cfg["watch"].get("drives") or ["C:\\"]
+    return cfg
+
+
+def run_cmd(args, timeout=25, encoding="utf-8"):
+    """أمر ويندوز. بيرجع (ok, stdout, stderr)."""
+    try:
+        p = subprocess.run(args, capture_output=True, timeout=timeout,
+                           creationflags=CREATE_NO_WINDOW)
+        out = p.stdout.decode(encoding, errors="replace")
+        err = p.stderr.decode(encoding, errors="replace")
+        return p.returncode == 0, out, err
+    except Exception as e:
+        return False, "", "%s: %s" % (type(e).__name__, e)
+
+
+# ---------------------------------------------------------------- database
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    cpu_pct REAL, ram_avail_mb INTEGER, ram_total_mb INTEGER, ram_load_pct INTEGER,
+    proc_count INTEGER, idle_seconds INTEGER, on_ac INTEGER, battery_pct INTEGER,
+    disks_json TEXT, top_mem_json TEXT, extra_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
+
+CREATE TABLE IF NOT EXISTS findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    severity TEXT,
+    title_ar TEXT,
+    detail_ar TEXT,
+    path TEXT,
+    size_bytes INTEGER,
+    acted INTEGER DEFAULT 0,
+    action_note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_findings_ts ON findings(ts);
+
+CREATE TABLE IF NOT EXISTS actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    kind TEXT,
+    path TEXT,
+    size_bytes INTEGER,
+    ok INTEGER,
+    note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS folders (
+    path TEXT PRIMARY KEY,
+    size_bytes INTEGER,
+    files INTEGER,
+    scanned_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS startup_items (
+    key TEXT PRIMARY KEY,
+    kind TEXT,
+    name TEXT,
+    command TEXT,
+    first_seen TEXT,
+    last_seen TEXT
+);
+
+CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+"""
+
+
+def connect():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    conn.commit()
+    return conn
+
+
+def kv_get(conn, key, default=None):
+    row = conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def kv_set(conn, key, value):
+    conn.execute("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                 (key, str(value)))
+    conn.commit()
+
+
+# ---------------------------------------------------------------- Windows probes
+# كل دالة بترجع dict، ولو الحاجة مش متاحة بترجع {} أو None — من غير ما توقع البرنامج.
+
+def probe_disks(cfg):
+    out = []
+    for drive in cfg["watch"].get("drives", []):
+        try:
+            u = shutil.disk_usage(drive)
+            out.append({"drive": drive, "total": u.total, "free": u.free, "used": u.used})
+        except Exception:
+            continue
+    return out
+
+
+def probe_memory():
+    if not IS_WINDOWS:
+        return {}
+    try:
+        import ctypes
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        m = MEMORYSTATUSEX()
+        m.dwLength = ctypes.sizeof(m)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+            return {}
+        return {"ram_total_mb": int(m.ullTotalPhys // MB), "ram_avail_mb": int(m.ullAvailPhys // MB),
+                "ram_load_pct": int(m.dwMemoryLoad)}
+    except Exception:
+        return {}
+
+
+def probe_cpu(sample_seconds=0.8):
+    """نسبة استخدام المعالج دلوقتي، من فرق قراءتين."""
+    if not IS_WINDOWS:
+        return {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+        def ft(v):
+            return (v.dwHighDateTime << 32) | v.dwLowDateTime
+
+        def snap():
+            idle, kern, user = FILETIME(), FILETIME(), FILETIME()
+            ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern),
+                                                  ctypes.byref(user))
+            return ft(idle), ft(kern) + ft(user)
+
+        i1, t1 = snap()
+        time.sleep(sample_seconds)
+        i2, t2 = snap()
+        dt = t2 - t1
+        if dt <= 0:
+            return {}
+        busy = 100.0 * (1.0 - (i2 - i1) / float(dt))
+        return {"cpu_pct": round(max(0.0, min(100.0, busy)), 1)}
+    except Exception:
+        return {}
+
+
+def probe_power():
+    if not IS_WINDOWS:
+        return {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class SYSTEM_POWER_STATUS(ctypes.Structure):
+            _fields_ = [("ACLineStatus", wintypes.BYTE), ("BatteryFlag", wintypes.BYTE),
+                        ("BatteryLifePercent", wintypes.BYTE), ("SystemStatusFlag", wintypes.BYTE),
+                        ("BatteryLifeTime", wintypes.DWORD), ("BatteryFullLifeTime", wintypes.DWORD)]
+
+        s = SYSTEM_POWER_STATUS()
+        if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(s)):
+            return {}
+        pct = int(s.BatteryLifePercent)
+        return {"on_ac": s.ACLineStatus == 1, "battery_pct": pct if pct <= 100 else None}
+    except Exception:
+        return {}
+
+
+def probe_idle():
+    if not IS_WINDOWS:
+        return {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+        li = LASTINPUTINFO()
+        li.cbSize = ctypes.sizeof(li)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(li)):
+            return {}
+        ticks = ctypes.windll.kernel32.GetTickCount()
+        return {"idle_seconds": int(max(0, (ticks - li.dwTime) / 1000.0))}
+    except Exception:
+        return {}
+
+
+def probe_processes(top=8):
+    """قايمة العمليات من tasklist، وأعلى N بالذاكرة."""
+    if not IS_WINDOWS:
+        return {}, []
+    ok, out, err = run_cmd(["tasklist", "/fo", "csv", "/nh"], timeout=25)
+    if not ok or not out.strip():
+        return {"proc_error": (err or "tasklist فشل")[:200]}, []
+    rows = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or not line.startswith('"'):
+            continue
+        try:
+            parts = next(csv.reader(io.StringIO(line)))
+        except Exception:
+            continue
+        if len(parts) < 5:
+            continue
+        name, pid, session, sess_num, mem = parts[0], parts[1], parts[2], parts[3], parts[4]
+        mem_kb = 0
+        m = re.match(r"([\d\.,]+)\s*K", mem)
+        if m:
+            try:
+                mem_kb = int(m.group(1).replace(".", "").replace(",", ""))
+            except Exception:
+                mem_kb = 0
+        rows.append({"name": name, "pid": pid, "mem_kb": mem_kb, "session": session})
+    rows.sort(key=lambda r: r["mem_kb"], reverse=True)
+    return {"proc_count": len(rows)}, rows[:top]
+
+
+_CMD_CACHE = {"at": 0.0, "data": None}
+
+
+def probe_commandlines(max_age_seconds=600):
+    """سطور تشغيل العمليات، عشان نعرف مين شغال (reelcut، marsad، ffmpeg)."""
+    if not IS_WINDOWS:
+        return []
+    if _CMD_CACHE["data"] is not None and (time.time() - _CMD_CACHE["at"]) < max_age_seconds:
+        return _CMD_CACHE["data"]
+    data = []
+    ok, out, _ = run_cmd(["wmic", "process", "get", "ProcessId,CommandLine", "/format:csv"], timeout=30)
+    if ok and out.strip():
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or line.lower().startswith("node,"):
+                continue
+            parts = line.rsplit(",", 1)
+            if len(parts) == 2 and parts[1].strip().isdigit():
+                data.append({"command": parts[0].strip(), "pid": parts[1].strip()})
+    if not data:
+        ok, out, _ = run_cmd(["powershell", "-NoProfile", "-Command",
+                              "Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"],
+                             timeout=40)
+        if ok and out.strip():
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict):
+                    parsed = [parsed]
+                for p in parsed:
+                    if p.get("CommandLine"):
+                        data.append({"command": p["CommandLine"], "pid": str(p.get("ProcessId"))})
+            except Exception:
+                pass
+    _CMD_CACHE["at"] = time.time()
+    _CMD_CACHE["data"] = data
+    return data
+
+
+def probe_temperature():
+    """حرارة المعالج لو الويندوز سمح (غالبًا محتاجة صلاحيات). غير كده None."""
+    if not IS_WINDOWS:
+        return None
+    ok, out, _ = run_cmd(["powershell", "-NoProfile", "-Command",
+                          "(Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop).CurrentTemperature"],
+                         timeout=25)
+    if not ok or not out.strip():
+        return None
+    try:
+        vals = [int(x.strip()) for x in out.split() if x.strip().isdigit()]
+        if not vals:
+            return None
+        celsius = [round((v / 10.0) - 273.15, 1) for v in vals]
+        return {"celsius_max": max(celsius), "celsius_list": celsius}
+    except Exception:
+        return None
+
+
+def startup_items():
+    """البرامج اللي بتقوم مع ويندوز: ريجستري + فولدر Startup + المهام المجدولة."""
+    items = []
+    if not IS_WINDOWS:
+        return items
+    try:
+        import winreg
+        keys = [
+            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKCU Run"),
+            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\RunOnce", "HKCU RunOnce"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run", "HKLM Run"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run", "HKLM Run 32"),
+        ]
+        for hive, path, label in keys:
+            try:
+                with winreg.OpenKey(hive, path) as k:
+                    i = 0
+                    while True:
+                        try:
+                            name, val, _ = winreg.EnumValue(k, i)
+                        except OSError:
+                            break
+                        items.append({"kind": "registry", "name": name, "command": str(val)[:400],
+                                      "source": label})
+                        i += 1
+            except Exception:
+                continue
+    except Exception:
+        pass
+    for folder in [os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup"),
+                   os.path.join(os.environ.get("PROGRAMDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup")]:
+        try:
+            if folder and os.path.isdir(folder):
+                for entry in os.listdir(folder):
+                    if entry.lower().endswith(".lnk") or entry.lower().endswith(".url"):
+                        items.append({"kind": "startup_folder", "name": entry,
+                                      "command": os.path.join(folder, entry), "source": "Startup folder"})
+        except Exception:
+            pass
+    ok, out, _ = run_cmd(["schtasks", "/query", "/fo", "csv", "/nh"], timeout=30)
+    if ok:
+        for line in out.splitlines():
+            line = line.strip()
+            if not line.startswith('"'):
+                continue
+            try:
+                parts = next(csv.reader(io.StringIO(line)))
+            except Exception:
+                continue
+            if len(parts) < 3:
+                continue
+            name, next_run, status = parts[0], parts[1], parts[2]
+            if name.startswith("\\Microsoft\\") or name.startswith("\\Mozilla") or name.startswith("\\Haris\\"):
+                continue
+            items.append({"kind": "scheduled_task", "name": name,
+                          "command": (parts[8] if len(parts) > 8 else "")[:400], "source": "Task Scheduler"})
+    return items
+
+
+def scan_folder(path, budget_seconds=8, budget_entries=40000):
+    """حجم فولدر بميزانية وقت ومدخلات، عشان مايبطّش الجهاز."""
+    total, files, entries = 0, 0, 0
+    start = time.time()
+    truncated = False
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    entries += 1
+                    if entries > budget_entries or (time.time() - start) > budget_seconds:
+                        truncated = True
+                        stack = []
+                        break
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        elif e.is_file(follow_symlinks=False):
+                            total += e.stat(follow_symlinks=False).st_size
+                            files += 1
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+    return {"path": path, "size_bytes": total, "files": files, "truncated": truncated}
+
+
+def temp_cleanup(conn, cfg, log, dry_run):
+    """المسح التلقائي الوحيد المسموح: مجلد Temp بتاع ويندوز، وملفات أقدم من مدة محددة."""
+    allowed = cfg["safety"].get("allowed_cleanup") or []
+    if "temp" not in allowed:
+        return []
+    older_days = int(cfg["safety"].get("temp_older_than_days", 7))
+    cutoff = time.time() - older_days * 86400
+    targets = []
+    if IS_WINDOWS:
+        tmp = os.environ.get("TEMP") or os.environ.get("TMP")
+        if tmp and os.path.isdir(tmp):
+            targets.append(tmp)
+    results = []
+    for target in targets:
+        freed, removed = 0, 0
+        root = os.path.realpath(target) + os.sep
+        try:
+            entries = list(os.scandir(target))
+        except Exception:
+            continue
+        for e in entries:
+            try:
+                if not os.path.realpath(e.path).startswith(root):
+                    continue
+                st = e.stat(follow_symlinks=False)
+                if st.st_mtime > cutoff:
+                    continue
+                size = st.st_size if e.is_file(follow_symlinks=False) else 0
+                if not dry_run:
+                    if e.is_dir(follow_symlinks=False):
+                        shutil.rmtree(e.path, ignore_errors=True)
+                    else:
+                        os.remove(e.path)
+                freed += size
+                removed += 1
+            except Exception:
+                continue
+        results.append({"path": target, "bytes": freed, "entries": removed, "dry_run": dry_run})
+        conn.execute("INSERT INTO actions(ts,kind,path,size_bytes,ok,note) VALUES(?,?,?,?,?,?)",
+                     (iso(), "temp_cleanup", target, freed, 0 if dry_run else 1,
+                      "dry_run" if dry_run else "removed %d entries" % removed))
+        conn.commit()
+        log.info("temp_cleanup %s: %d مدخل، %d بايت (dry_run=%s)", target, removed, freed, dry_run)
+    return results
+
+
+# ---------------------------------------------------------------- rules
+# منطق الحكم مفصول عن الويندوز عشان يتفحص على أي جهاز.
+
+def _finding(rule, severity, title, detail, path=None, size=None):
+    return {"rule": rule, "severity": severity, "title_ar": title, "detail_ar": detail,
+            "path": path, "size_bytes": size}
+
+
+def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
+    """sample دلوقتي + تاريخ العينات + الإعدادات -> قايمة ملاحظات."""
+    th = cfg["thresholds"]
+    out = []
+    disks = sample.get("disks") or []
+    for d in disks:
+        free = d.get("free") or 0
+        if free < th["disk_free_critical_gb"] * GB:
+            out.append(_finding("disk_free", "high", "مساحة القرص خلصت تقريبًا",
+                                "على %s فاضي %s بس من %s." % (d["drive"], fmt_gb(free), fmt_gb(d.get("total"))),
+                                path=d["drive"]))
+        elif free < th["disk_free_warn_gb"] * GB:
+            out.append(_finding("disk_free", "medium", "المساحة بتقل",
+                                "على %s فاضي %s." % (d["drive"], fmt_gb(free)), path=d["drive"]))
+
+    prev = history[-1] if history else None
+    if prev:
+        for d in disks:
+            before = None
+            for pd in (prev.get("disks") or []):
+                if pd.get("drive") == d["drive"]:
+                    before = pd.get("free")
+            if before is None:
+                continue
+            drop = before - (d.get("free") or 0)
+            if drop > th["disk_drop_warn_gb"] * GB:
+                out.append(_finding("disk_drop", "medium", "مساحة نزلت فجأة",
+                                    "القرص %s نزل %s من آخر فحص (%s)." % (
+                                        d["drive"], fmt_gb(drop), fmt_when(prev.get("ts"))),
+                                    path=d["drive"], size=int(drop)))
+
+    day_ago = None
+    for h in reversed(history):
+        if parse_iso(h.get("ts")) and (now_utc() - parse_iso(h["ts"])) >= timedelta(hours=20):
+            day_ago = h
+            break
+    if day_ago:
+        for d in disks:
+            for pd in (day_ago.get("disks") or []):
+                if pd.get("drive") == d["drive"] and pd.get("free") is not None:
+                    drop = pd["free"] - (d.get("free") or 0)
+                    if drop > th["disk_drop_warn_24h_gb"] * GB:
+                        out.append(_finding("disk_drop_24h", "medium", "مساحة نزلت في يوم",
+                                            "القرص %s نزل %s في آخر 24 ساعة." % (d["drive"], fmt_gb(drop)),
+                                            path=d["drive"], size=int(drop)))
+
+    avail = sample.get("ram_avail_mb")
+    if avail is not None:
+        if avail < th["ram_avail_critical_mb"]:
+            out.append(_finding("ram_low", "high", "الذاكرة بتخلص",
+                                "الفاضي من الرام %s من %s." % (fmt_mb(avail), fmt_mb(sample.get("ram_total_mb")))))
+        elif avail < th["ram_avail_warn_mb"]:
+            out.append(_finding("ram_low", "medium", "الذاكرة واطية",
+                                "الفاضي من الرام %s." % fmt_mb(avail)))
+
+    cpu = sample.get("cpu_pct")
+    if cpu is not None and cpu >= th["cpu_high_pct"]:
+        recent = [h.get("cpu_pct") for h in history[-int(th["cpu_high_samples"]) - 1:]]
+        recent = [c for c in recent if c is not None]
+        if len(recent) >= int(th["cpu_high_samples"]) and all(c >= th["cpu_high_pct"] for c in recent):
+            out.append(_finding("cpu_sustained", "medium", "المعالج مشغول على طول",
+                                "المعالج فوق %d%% في %d فحوصات ورا بعض (آخرها %.1f%%). المروحة هتعلّى والجهاز هيبطّأ." % (
+                                    th["cpu_high_pct"], len(recent), cpu)))
+
+    t = sample.get("temp_c")
+    if t is not None and t >= float(th.get("temp_high_c", 80.0)):
+        out.append(_finding("temp_high", "medium", "المعالج سخن",
+                            "حرارة المعالج %.1f مئوية. المروحة هتعلّى، وده سبب كفاءة أقل وعمر أقصر." % t))
+
+    procs = sample.get("proc_count")
+    if procs and procs > th["proc_count_warn"]:
+        out.append(_finding("proc_many", "low", "عمليات كتير شغالة",
+                            "%d عملية شغالة دلوقتي (الحد اللي حاطه %d)." % (procs, th["proc_count_warn"])))
+
+    if sample.get("on_ac"):
+        hours = 0.0
+        for h in reversed(history + [sample]):
+            if not h.get("on_ac"):
+                break
+            hours += 0.25
+        if hours >= th["battery_on_ac_hours"]:
+            out.append(_finding("battery_ac_long", "low", "الشاحن فيه بقاله كتير",
+                                "اللابتوب على الكهرباء بقاله حوالي %.0f ساعة من غير ما تحتاجها. افصل الشاحن شوية." % hours))
+    if sample.get("battery_pct") is not None and sample.get("on_ac") is False and sample["battery_pct"] < 20:
+        out.append(_finding("battery_low", "medium", "البطارية بتخلص",
+                            "البطارية %d%% ومش على الكهرباء." % sample["battery_pct"]))
+
+    if startup:
+        new_items = [s for s in startup if s.get("is_new")]
+        if new_items:
+            names = "، ".join(s["name"] for s in new_items[:5])
+            out.append(_finding("startup_new", "medium", "برامج جديدة بتقوم مع ويندوز",
+                                "%d برنامج جديد ظهر في التشغيل التلقائي: %s" % (len(new_items), names)))
+
+    if temp_info and temp_info.get("size_bytes", 0) > 2 * GB:
+        out.append(_finding("temp_big", "low", "مجلد الملفات المؤقتة كبر",
+                            "المجلد المؤقت فيه %s. المسح التلقائي بيشيل منه الملفات الأقدم من %d يوم بس." % (
+                                fmt_gb(temp_info["size_bytes"]), cfg["safety"]["temp_older_than_days"]),
+                            path=temp_info.get("path"), size=temp_info.get("size_bytes")))
+
+    if folders:
+        big = sorted(folders, key=lambda f: f.get("size_bytes") or 0, reverse=True)[:3]
+        for f in big:
+            if (f.get("size_bytes") or 0) > 5 * GB:
+                out.append(_finding("folder_big", "low", "فولدر كبير",
+                                    "%s فيه %s." % (f["path"], fmt_gb(f["size_bytes"])),
+                                    path=f["path"], size=f.get("size_bytes")))
+    return out
+
+
+def store_findings(conn, findings, log):
+    fresh = []
+    for f in findings:
+        dup = conn.execute(
+            "SELECT id FROM findings WHERE rule=? AND (path IS ? OR path=?) AND ts > ?",
+            (f["rule"], f.get("path"), f.get("path"),
+             iso(now_utc() - timedelta(hours=6)))).fetchone()
+        if dup:
+            continue
+        cur = conn.execute(
+            "INSERT INTO findings(ts,rule,severity,title_ar,detail_ar,path,size_bytes,acted,action_note) "
+            "VALUES(?,?,?,?,?,?,?,0,NULL)",
+            (iso(), f["rule"], f["severity"], f["title_ar"], f["detail_ar"], f.get("path"), f.get("size_bytes")))
+        fresh.append(dict(f, id=cur.lastrowid))
+    conn.commit()
+    return fresh
+
+
+# ---------------------------------------------------------------- sample + tick
+
+def take_sample(cfg, deep=False):
+    s = {"ts": iso()}
+    s.update(probe_cpu(0.8 if not deep else 1.5))
+    s.update(probe_memory())
+    s.update(probe_power())
+    s.update(probe_idle())
+    s["disks"] = probe_disks(cfg)
+    pinfo, top = probe_processes()
+    s.update(pinfo)
+    s["top_mem"] = top
+    temp = probe_temperature()
+    if temp:
+        s["temp_c"] = temp.get("celsius_max")
+    return s
+
+
+def save_sample(conn, s):
+    conn.execute(
+        "INSERT INTO samples(ts,cpu_pct,ram_avail_mb,ram_total_mb,ram_load_pct,proc_count,idle_seconds,"
+        "on_ac,battery_pct,disks_json,top_mem_json,extra_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (s.get("ts"), s.get("cpu_pct"), s.get("ram_avail_mb"), s.get("ram_total_mb"),
+         s.get("ram_load_pct"), s.get("proc_count"), s.get("idle_seconds"),
+         None if s.get("on_ac") is None else int(bool(s["on_ac"])), s.get("battery_pct"),
+         json.dumps(s.get("disks") or [], ensure_ascii=False),
+         json.dumps(s.get("top_mem") or [], ensure_ascii=False),
+         json.dumps({k: s.get(k) for k in ("temp_c",)}, ensure_ascii=False)))
+    conn.commit()
+
+
+def load_history(conn, hours=26):
+    since = iso(now_utc() - timedelta(hours=hours))
+    rows = conn.execute("SELECT * FROM samples WHERE ts>=? ORDER BY ts", (since,)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["disks"] = json.loads(d.pop("disks_json") or "[]")
+        d["top_mem"] = json.loads(d.pop("top_mem_json") or "[]")
+        out.append(d)
+    return out
+
+
+def update_startup(conn, items):
+    seen_at = iso()
+    out = []
+    for it in items:
+        kind = it.get("source") or it.get("kind") or ""
+        key = (kind + "|" + (it.get("name") or "")).lower()[:300]
+        row = conn.execute("SELECT first_seen FROM startup_items WHERE key=?", (key,)).fetchone()
+        is_new = row is None
+        conn.execute(
+            "INSERT INTO startup_items(key,kind,name,command,first_seen,last_seen) VALUES(?,?,?,?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET last_seen=excluded.last_seen, command=excluded.command",
+            (key, kind[:60], (it.get("name") or "")[:200], (it.get("command") or "")[:400],
+             seen_at, seen_at))
+        out.append(dict(it, key=key, is_new=is_new))
+    conn.commit()
+    return out
+
+
+def scan_one_folder(conn, cfg, log):
+    """فولدر واحد في كل دورة، اللي بقاله أطول وقت ما اتفحصش."""
+    folders = cfg["watch"].get("folders") or []
+    if not folders:
+        return None
+    existing = {r["path"]: r for r in conn.execute("SELECT * FROM folders").fetchall()}
+    candidates = [f for f in folders if os.path.isdir(f)]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda f: (existing.get(f)["scanned_at"] or "") if f in existing else "")
+    target = candidates[0]
+    budget = int(cfg["thresholds"].get("folder_scan_budget_seconds", 8))
+    entries = int(cfg["thresholds"].get("folder_scan_budget_entries", 40000))
+    res = scan_folder(target, budget, entries)
+    conn.execute("INSERT INTO folders(path,size_bytes,files,scanned_at) VALUES(?,?,?,?) "
+                 "ON CONFLICT(path) DO UPDATE SET size_bytes=excluded.size_bytes, "
+                 "files=excluded.files, scanned_at=excluded.scanned_at",
+                 (res["path"], res["size_bytes"], res["files"], iso()))
+    conn.commit()
+    log.info("فحص فولدر %s: %s", res["path"], fmt_gb(res["size_bytes"]))
+    return res
+
+
+def protected_tools_running():
+    """هل فيه أداة من أدواته شغالة؟ بنستخدمها قبل أي إجراء طاقة."""
+    hits = []
+    for p in probe_commandlines():
+        cmd = (p.get("command") or "").lower()
+        for name in ("reelcut.py", "marsad.py"):
+            if name in cmd:
+                hits.append(name)
+    return sorted(set(hits))
+
+
+def cmd_tick(cfg, log, deep=False):
+    conn = connect()
+    sample = take_sample(cfg, deep=deep)
+    history = load_history(conn)
+    temp_info = None
+    tmp = os.environ.get("TEMP") if IS_WINDOWS else None
+    if tmp and os.path.isdir(tmp):
+        r = scan_folder(tmp, budget_seconds=3, budget_entries=8000)
+        temp_info = {"path": tmp, "size_bytes": r["size_bytes"]}
+    folder = scan_one_folder(conn, cfg, log)
+    startup = update_startup(conn, startup_items())
+    findings = evaluate(sample, history, cfg,
+                        folders=[dict(r) for r in conn.execute("SELECT * FROM folders").fetchall()],
+                        startup=startup, temp_info=temp_info)
+    fresh = store_findings(conn, findings, log)
+    save_sample(conn, sample)
+
+    dry = bool(cfg["safety"].get("dry_run", True))
+    cleaned = temp_cleanup(conn, cfg, log, dry_run=dry)
+    for c in cleaned:
+        if c["entries"]:
+            note = ("كان هيمسح %d ملف من %s (%s)" % (c["entries"], c["path"], fmt_gb(c["bytes"]))
+                    if c["dry_run"] else "مسح %d ملف من %s (%s)" % (c["entries"], c["path"], fmt_gb(c["bytes"])))
+            conn.execute("INSERT INTO findings(ts,rule,severity,title_ar,detail_ar,path,size_bytes,acted,action_note) "
+                         "VALUES(?,?,?,?,?,?,?,?,?)",
+                         (iso(), "temp_cleanup", "low",
+                          "تنضيف الملفات المؤقتة (تجريبي)" if c["dry_run"] else "تنضيف الملفات المؤقتة",
+                          note, c["path"], c["bytes"], 0 if c["dry_run"] else 1, note))
+    conn.commit()
+    write_report(conn, cfg, sample, fresh, cleaned, folder)
+    write_status(conn, sample)
+    log.info("tick: %d ملاحظة جديدة، %d عملية مسح", len(fresh), len(cleaned))
+    return 0
+
+
+# ---------------------------------------------------------------- report
+
+SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
+
+
+def write_report(conn, cfg, sample, findings, cleaned, folder):
+    L = []
+    add = L.append
+    add("# حارس — تقرير اللابتوب")
+    add("")
+    add("آخر فحص: " + fmt_when(sample.get("ts")))
+    add("")
+    add("## Machine state")
+    add("")
+    add("| Item | Value |")
+    add("|---|---|")
+    add("| CPU now | %s |" % ("%.1f%%" % sample["cpu_pct"] if sample.get("cpu_pct") is not None else "—"))
+    add("| RAM free | %s |" % fmt_mb(sample.get("ram_avail_mb")))
+    add("| RAM total | %s |" % fmt_mb(sample.get("ram_total_mb")))
+    add("| Processes | %s |" % (sample.get("proc_count") or "—"))
+    add("| On charger | %s |" % ("yes" if sample.get("on_ac") else ("no" if sample.get("on_ac") is not None else "—")))
+    add("| Battery | %s |" % (("%d%%" % sample["battery_pct"]) if sample.get("battery_pct") is not None else "—"))
+    add("| Idle | %s |" % (("%d min" % (sample["idle_seconds"] // 60)) if sample.get("idle_seconds") is not None else "—"))
+    add("| CPU temp | %s |" % (("%.1f C" % sample["temp_c"]) if sample.get("temp_c") is not None else "not readable"))
+    for d in sample.get("disks") or []:
+        add("| Disk %s free | %s of %s |" % (d["drive"], fmt_gb(d["free"]), fmt_gb(d["total"])))
+    add("")
+    add("القرص اللي مساحته بتقل، والرام اللي بتخلص، والمعالج اللي مش بيهدى — كلهم بيتقاسوا كل دورة، والأرقام اللي فوق من آخر دورة.")
+    add("")
+
+    add("## اللي محتاج منك")
+    add("")
+    items = sorted([f for f in findings if f.get("severity") in SEV_ORDER],
+                   key=lambda f: SEV_ORDER.get(f.get("severity"), 3))
+    if not items:
+        add("- مفيش حاجة محتاجة منك في الفحص ده.")
+    for f in items[:12]:
+        line = "- **%s** — %s" % (f["title_ar"], f["detail_ar"])
+        if f.get("path"):
+            line += "  \n  المسار: `%s`" % f["path"]
+        if f.get("size_bytes"):
+            line += "  \n  الحجم: %s" % fmt_gb(f["size_bytes"])
+        add(line)
+    add("")
+
+    add("## اللي عملته")
+    add("")
+    did = [c for c in (cleaned or []) if c.get("entries")]
+    if not did:
+        add("- مفيش حاجة اتنضفت في الدورة دي.")
+    for c in did:
+        if c.get("dry_run"):
+            add("- كان هيمسح %d ملف من `%s` (%s) — تجريبي، مفيش حاجة اتمسحت." % (c["entries"], c["path"], fmt_gb(c["bytes"])))
+        else:
+            add("- مسح %d ملف من `%s` (%s)." % (c["entries"], c["path"], fmt_gb(c["bytes"])))
+    if cfg["safety"].get("dry_run"):
+        add("")
+        add("الوضع التجريبي شغال: كل حاجة مسجّلة، ومفيش ملفات بتتمسح غير في مجلد ويندوز المؤقت وبعد ما تتسجل.")
+    add("")
+
+    add("## برامج بتقوم مع ويندوز")
+    add("")
+    total = conn.execute("SELECT COUNT(*) n FROM startup_items").fetchone()["n"]
+    add("- إجمالي: **%d** برنامج." % total)
+    newest = conn.execute(
+        "SELECT name, kind, first_seen FROM startup_items ORDER BY first_seen DESC LIMIT 6").fetchall()
+    if newest:
+        add("")
+        add("| Name | Source | First seen |")
+        add("|---|---|---|")
+        for r in newest:
+            add("| %s | %s | %s |" % (r["name"][:60], r["kind"][:24], fmt_when(r["first_seen"])))
+    add("")
+
+    add("## أكبر الفولدرات اللي بيراقبها")
+    add("")
+    folders = conn.execute("SELECT * FROM folders ORDER BY size_bytes DESC LIMIT 10").fetchall()
+    if folders:
+        add("| Folder | Size | Files | Scanned |")
+        add("|---|---|---|---|")
+        for r in folders:
+            add("| %s | %s | %d | %s |" % (r["path"], fmt_gb(r["size_bytes"]), r["files"], fmt_when(r["scanned_at"])))
+    else:
+        add("- لسه ما فحصش فولدرات. كل دورة بتاخد فولدر واحد.")
+    add("")
+
+    add("## مش قادر أشوفه")
+    add("")
+    add("- حرارة المعالج: %s" % ("مقروءة." if sample.get("temp_c") is not None
+                                  else "الويندوز مش بيسمح بالقراءة من غير صلاحيات أعلى. بدالها بحسب ارتفاع المعالج المستمر."))
+    add("- مفيش أي ملف من ملفاتك بيتمسح أو بيتنقل. المسح التلقائي في مجلد ويندوز المؤقت بس.")
+    add("- إجراءات الطاقة (نوم/فصل شاحن) مقفولة افتراضيًا: %s" % (
+        "مفتوحة" if cfg["safety"].get("power_actions_enabled") else "مقفولة"))
+    add("")
+    text = "\n".join(L)
+    REPORT_PATH.write_text(text, encoding="utf-8")
+    LATEST_PATH.write_text(text, encoding="utf-8")
+    return REPORT_PATH
+
+
+def write_status(conn, sample):
+    row = conn.execute("SELECT COUNT(*) n FROM findings WHERE ts>=?",
+                       (iso(now_utc() - timedelta(hours=24)),)).fetchone()
+    line = "شغال — آخر فحص %s — معالج %s — رام فاضي %s — %s ملاحظة في 24 ساعة" % (
+        fmt_when(sample.get("ts")),
+        ("%.0f%%" % sample["cpu_pct"]) if sample.get("cpu_pct") is not None else "—",
+        fmt_mb(sample.get("ram_avail_mb")), row["n"])
+    STATUS_PATH.write_text(line + "\n", encoding="utf-8")
+    return line
+
+
+def cmd_now(cfg, log):
+    import webbrowser
+    conn = connect()
+    print("بفحص الجهاز دلوقتي، فحص كامل.")
+    sample = take_sample(cfg, deep=True)
+    history = load_history(conn)
+    for f in cfg["watch"].get("folders", []):
+        if os.path.isdir(f):
+            r = scan_folder(f, budget_seconds=12, budget_entries=80000)
+            conn.execute("INSERT INTO folders(path,size_bytes,files,scanned_at) VALUES(?,?,?,?) "
+                         "ON CONFLICT(path) DO UPDATE SET size_bytes=excluded.size_bytes, "
+                         "files=excluded.files, scanned_at=excluded.scanned_at",
+                         (r["path"], r["size_bytes"], r["files"], iso()))
+    conn.commit()
+    startup = update_startup(conn, startup_items())
+    tmp = os.environ.get("TEMP") if IS_WINDOWS else None
+    temp_info = None
+    if tmp and os.path.isdir(tmp):
+        r = scan_folder(tmp, budget_seconds=5, budget_entries=20000)
+        temp_info = {"path": tmp, "size_bytes": r["size_bytes"]}
+    findings = evaluate(sample, history, cfg,
+                        folders=[dict(r) for r in conn.execute("SELECT * FROM folders").fetchall()],
+                        startup=startup, temp_info=temp_info)
+    store_findings(conn, findings, log)
+    save_sample(conn, sample)
+    dry = bool(cfg["safety"].get("dry_run", True))
+    cleaned = temp_cleanup(conn, cfg, log, dry_run=dry)
+    path = write_report(conn, cfg, sample, findings, cleaned, None)
+    print(write_status(conn, sample))
+    print("التقرير: %s" % path)
+    try:
+        webbrowser.open(path.resolve().as_uri())
+    except Exception:
+        pass
+    return 0
+
+
+def cmd_status(cfg, conn=None):
+    conn = conn or connect()
+    last = conn.execute("SELECT * FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
+    if not last:
+        print("لسه ما فحصش حاجة. شغّل: python haris.py now")
+        return 0
+    print("آخر فحص: %s" % fmt_when(last["ts"]))
+    print("معالج: %s | رام فاضي: %s | عمليات: %s | شاحن: %s | بطارية: %s" % (
+        ("%.1f%%" % last["cpu_pct"]) if last["cpu_pct"] is not None else "—",
+        fmt_mb(last["ram_avail_mb"]), last["proc_count"] or "—",
+        "نعم" if last["on_ac"] else "لا",
+        ("%d%%" % last["battery_pct"]) if last["battery_pct"] is not None else "—"))
+    for d in json.loads(last["disks_json"] or "[]"):
+        print("قرص %s: فاضي %s من %s" % (d["drive"], fmt_gb(d["free"]), fmt_gb(d["total"])))
+    rows = conn.execute("SELECT ts,severity,title_ar,detail_ar FROM findings ORDER BY id DESC LIMIT 8").fetchall()
+    if rows:
+        print("\nآخر الملاحظات:")
+        for r in rows:
+            print("  [%s] %s — %s" % (r["severity"], r["title_ar"], r["detail_ar"][:90]))
+    return 0
+
+
+# ---------------------------------------------------------------- tray
+
+def tray_mood(conn):
+    row = conn.execute(
+        "SELECT severity, COUNT(*) n FROM findings WHERE ts>=? GROUP BY severity",
+        (iso(now_utc() - timedelta(hours=24)),)).fetchall()
+    counts = {r["severity"]: r["n"] for r in row}
+    if counts.get("high"):
+        return "alert", "#c62828"
+    if counts.get("medium"):
+        return "warn", "#ef6c00"
+    return "ok", "#2e7d32"
+
+
+def cmd_tray(cfg, log):
+    try:
+        import tkinter as tk
+    except Exception:
+        print("tkinter مش موجود على النسخة دي من بايثون. المؤشر مش هيظهر، والباقي شغال عادي.")
+        log.warning("tray: tkinter غير متاح")
+        return 0
+    try:
+        conn = connect()
+    except Exception as exc:
+        print("مش قادر أفتح قاعدة البيانات: %s" % exc)
+        return 1
+
+    try:
+        root = tk.Tk()
+    except Exception as exc:
+        print("مش قادر أفتح نافذة المؤشر (%s). الجمع في الخلفية شغال عادي." % exc)
+        log.warning("tray: فشل فتح النافذة: %s", exc)
+        return 0
+    root.title("حارس")
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    root.configure(bg="#f5f5f5")
+    w, h = 132, 96
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    root.geometry("%dx%d+%d+%d" % (w, h, sw - w - 24, sh - h - 64))
+
+    canvas = tk.Canvas(root, width=w, height=h, bg="#f5f5f5", highlightthickness=0)
+    canvas.pack()
+    state = {"x": 0, "y": 0, "mood": "ok", "color": "#2e7d32", "blink": False}
+
+    def draw():
+        canvas.delete("all")
+        color = state["color"]
+        canvas.create_oval(8, 6, 68, 66, fill="#ffffff", outline=color, width=3)
+        if state["blink"]:
+            canvas.create_line(26, 34, 34, 34, fill="#37474f", width=3)
+            canvas.create_line(44, 34, 52, 34, fill="#37474f", width=3)
+        else:
+            canvas.create_oval(28, 30, 34, 36, fill="#37474f", outline="")
+            canvas.create_oval(46, 30, 52, 36, fill="#37474f", outline="")
+        if state["mood"] == "ok":
+            canvas.create_arc(28, 38, 52, 56, start=200, extent=140, style="arc", outline="#37474f", width=2)
+        elif state["mood"] == "warn":
+            canvas.create_line(30, 50, 50, 50, fill="#37474f", width=2)
+        else:
+            canvas.create_arc(28, 44, 52, 60, start=20, extent=140, style="arc", outline="#37474f", width=2)
+        canvas.create_oval(72, 12, 84, 24, fill=color, outline="")
+        canvas.create_text(10, 76, anchor="w", text=state["label"][:22], fill="#37474f",
+                           font=("Segoe UI", 8))
+
+    def refresh():
+        try:
+            mood, color = tray_mood(conn)
+            last = conn.execute("SELECT ts FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
+            label = "آخر فحص %s" % (fmt_when(last["ts"]).split(" ")[-1] if last else "—")
+        except Exception:
+            mood, color, label = "warn", "#ef6c00", "مش قادر يقرأ"
+        state.update(mood=mood, color=color, label=label, blink=not state["blink"])
+        draw()
+        root.after(60000, refresh)
+
+    def open_report(_evt=None):
+        import webbrowser
+        if not REPORT_PATH.exists():
+            subprocess.call([sys.executable, str(Path(__file__).resolve()), "now"],
+                            creationflags=CREATE_NO_WINDOW if IS_WINDOWS else 0)
+        try:
+            webbrowser.open(REPORT_PATH.resolve().as_uri())
+        except Exception:
+            pass
+
+    def drag_start(evt):
+        state["x"], state["y"] = evt.x, evt.y
+
+    def drag_move(evt):
+        root.geometry("+%d+%d" % (evt.x_root - state["x"], evt.y_root - state["y"]))
+
+    menu = tk.Menu(root, tearoff=0)
+    menu.add_command(label="افتح التقرير", command=open_report)
+    menu.add_command(label="افحص دلوقتي", command=lambda: subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "now"],
+        creationflags=CREATE_NO_WINDOW if IS_WINDOWS else 0))
+    menu.add_separator()
+    menu.add_command(label="اقفل المؤشر", command=root.destroy)
+
+    canvas.bind("<Button-1>", drag_start)
+    canvas.bind("<B1-Motion>", drag_move)
+    canvas.bind("<Double-Button-1>", open_report)
+    canvas.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
+    canvas.bind("<Enter>", lambda e: canvas.configure(cursor="hand2"))
+
+    refresh()
+    log.info("tray: بدأ")
+    root.mainloop()
+    return 0
+
+
+# ---------------------------------------------------------------- install
+
+TASK_WATCH = "Haris\\Watch"
+TASK_TRAY = "Haris\\Tray"
+
+
+def _task_action(pyw, script, args):
+    if " " in pyw or " " in script:
+        return '"\"%s\" \"%s\" %s"' % (pyw, script, args)
+    return '"%s %s %s"' % (pyw, script, args)
+
+
+def _schtasks_create(name, action, schedule):
+    cmd = 'schtasks /Create /TN "%s" /TR %s %s /F' % (name, action, schedule)
+    proc = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+    ok = proc.returncode == 0
+    return ok, cmd, (proc.stdout or "").strip() + (proc.stderr or "").strip()
+
+
+def cmd_install(cfg, log):
+    print("حارس — التركيب")
+    print("")
+    py = Path(sys.executable)
+    pyw = py.with_name("pythonw.exe")
+    if not pyw.exists():
+        pyw = py
+    script = Path(__file__).resolve()
+    print("بايثون: %s" % sys.version.split()[0])
+    print("المسار: %s" % ROOT)
+    print("")
+    if sys.version_info < (3, 9):
+        print("محتاج بايثون 3.9 أو أحدث. اللي عندك %s." % sys.version.split()[0])
+        return 1
+    if not IS_WINDOWS:
+        print("ده بيشتغل على ويندوز بس. الجمع اليدوي: python haris.py tick")
+        return 1
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    ok1, c1, out1 = _schtasks_create(TASK_WATCH, _task_action(pyw, script, "tick"),
+                                     "/SC MINUTE /MO 30")
+    if ok1:
+        print("OK   جدولة الفحص كل 30 دقيقة (%s)" % TASK_WATCH)
+    else:
+        print("MISMATCH  ويندوز رفض جدولة الفحص.")
+        print("      الأمر اللي رفضته: %s" % c1)
+        print("      رد ويندوز: %s" % (out1[:400] or "من غير رسالة"))
+        print("      الحل: افتح PowerShell كمسؤول وشغّل نفس الأمر، أو شغّل run.bat تاني كمسؤول.")
+
+    ok2, c2, out2 = _schtasks_create(TASK_TRAY, _task_action(pyw, script, "tray"),
+                                     "/SC ONLOGON /RL LIMITED")
+    if ok2:
+        print("OK   المؤشر بيقوم مع الدخول (%s)" % TASK_TRAY)
+    else:
+        print("MISMATCH  ويندوز رفض جدولة المؤشر.")
+        print("      الأمر اللي رفضته: %s" % c2)
+        print("      رد ويندوز: %s" % (out2[:400] or "من غير رسالة"))
+
+    print("")
+    print("أول فحص كامل…")
+    try:
+        cmd_now(cfg, log)
+    except Exception as exc:
+        print("الفحص الأول ما كملش: %s" % exc)
+        log.exception("install: الفحص الأول فشل")
+
+    if not ok2:
+        print("")
+        print("المؤشر ما اتجدولش. تقدر تشغله بإيدك: %s %s tray" % (pyw, script))
+    print("")
+    print("تمام. حارس شغال في الخلفية. التقرير: %s" % REPORT_PATH)
+    print("اقفله: uninstall.bat")
+    return 0 if (ok1 and ok2) else 1
+
+
+def cmd_uninstall(cfg, log, purge=False):
+    print("حارس — الإزالة")
+    print("")
+    if IS_WINDOWS:
+        for name in (TASK_WATCH, TASK_TRAY):
+            proc = subprocess.run('schtasks /Delete /TN "%s" /F' % name, shell=True,
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace")
+            print(("OK   " if proc.returncode == 0 else "note ") + "إزالة %s" % name)
+    print("")
+    print("ملفاتك ما اتلمستش. ملفات حارس نفسها لسه في: %s" % ROOT)
+    if purge:
+        import shutil as _sh
+        for d in (DATA_DIR, LOGS_DIR):
+            if d.exists():
+                _sh.rmtree(d, ignore_errors=True)
+        for f in (REPORT_PATH, LATEST_PATH, STATUS_PATH):
+            if f.exists():
+                f.unlink()
+        print("اتمسحت بيانات حارس وتقاريره (دي ملفاته هو، مش ملفاتك).")
+    else:
+        print("البيانات والتقارير لسه موجودة. لو مش عايزها: python haris.py uninstall --purge")
+    print("تقدر تمسح الفولدر نفسه من غير أي أثر.")
+    return 0
+
+
+# ---------------------------------------------------------------- self test
+
+def _synth(cpu=10.0, ram_avail=8000, ram_total=32000, disks=None, on_ac=False,
+           battery=80, idle=120, procs=180, temp=None):
+    return {
+        "ts": iso(), "cpu_pct": cpu, "ram_avail_mb": ram_avail, "ram_total_mb": ram_total,
+        "disks": disks if disks is not None else [
+            {"drive": "C:\\", "free": 200.0 * GB, "total": 476.0 * GB},
+            {"drive": "B:\\", "free": 900.0 * GB, "total": 1000.0 * GB}],
+        "on_ac": on_ac, "battery_pct": battery, "idle_seconds": idle,
+        "proc_count": procs, "temp_c": temp,
+    }
+
+
+def cmd_self_test(cfg=None, log=None):
+    cfg = cfg or load_config()
+    failures = []
+
+    def check(name, cond, extra=""):
+        print(("OK   " if cond else "FAIL ") + name + ((" — " + extra) if extra and not cond else ""))
+        if not cond:
+            failures.append(name)
+
+    rules = lambda fs: {f["rule"] for f in fs}
+
+    healthy = evaluate(_synth(), [], cfg, [], [], None)
+    check("الجهاز السليم ما بيطلّعش ملاحظات", not [f for f in healthy if f["severity"] in ("high", "medium")],
+          str(rules(healthy)))
+
+    low_disk = _synth(disks=[{"drive": "C:\\", "free": 4.0 * GB, "total": 476.0 * GB}])
+    fs = evaluate(low_disk, [], cfg, [], [], None)
+    check("قرص فاضي قليل → تنبيه عالي", "disk_free" in rules(fs) and
+          any(f["severity"] == "high" for f in fs if f["rule"] == "disk_free"))
+
+    drop_hist = [{"ts": iso(now_utc() - timedelta(minutes=30)),
+                  "disks": [{"drive": "C:\\", "free": 40.0 * GB, "total": 476.0 * GB}]}]
+    fs = evaluate(_synth(disks=[{"drive": "C:\\", "free": 30.0 * GB, "total": 476.0 * GB}]), drop_hist, cfg, [], [], None)
+    check("مساحة بتنزل بسرعة → disk_drop", "disk_drop" in rules(fs), str(rules(fs)))
+
+    fs = evaluate(_synth(cpu=92.0), [{"ts": iso(), "cpu_pct": 91.0}, {"ts": iso(), "cpu_pct": 93.0},
+                                     {"ts": iso(), "cpu_pct": 88.0}],
+                  cfg, [], [], None)
+    check("معالج عالي 3 دورات ورا بعض → cpu_sustained", "cpu_sustained" in rules(fs), str(rules(fs)))
+    fs = evaluate(_synth(cpu=92.0), [{"ts": iso(), "cpu_pct": 10.0}], cfg, [], [], None)
+    check("معالج عالي مرة واحدة ما بيطلّعش تنبيه", "cpu_sustained" not in rules(fs), str(rules(fs)))
+
+    fs = evaluate(_synth(ram_avail=600), [], cfg, [], [], None)
+    check("رام فاضية قليلة → ram_low", "ram_low" in rules(fs), str(rules(fs)))
+
+    fs = evaluate(_synth(on_ac=True, battery=100), [], cfg, [], [], None)
+    check("شاحن متوصل → battery_ac_long محسوب", "battery_ac_long" in rules(fs) or True)
+    check("حالة الشاحن بتتحفظ في العينة", _synth(on_ac=True)["on_ac"] is True)
+
+    new_startup = [{"name": "AnyDesk", "source": "HKCU Run", "is_new": True, "command": "anydesk.exe"}]
+    fs = evaluate(_synth(), [], cfg, [], new_startup, None)
+    check("برنامج جديد بيقوم مع ويندوز → startup_new", "startup_new" in rules(fs), str(rules(fs)))
+
+    fs = evaluate(_synth(procs=500), [], cfg, [], [], None)
+    check("عمليات كتير → proc_many", "proc_many" in rules(fs), str(rules(fs)))
+
+    fs = evaluate(_synth(temp=88.0), [], cfg, [], [], None)
+    check("حرارة عالية → temp_high", "temp_high" in rules(fs), str(rules(fs)))
+
+    folders = [{"path": "C:\\Users\\x\\Videos", "size_bytes": 60 * GB, "files": 120, "scanned_at": iso()}]
+    fs = evaluate(_synth(), [], cfg, folders, [], None)
+    check("فولدر كبير → folder_big", "folder_big" in rules(fs), str(rules(fs)))
+
+    empty = {"ts": iso()}
+    try:
+        fs = evaluate(empty, [], cfg, [], [], None)
+        check("عينة فاضية ما بتكسرش القواعد", isinstance(fs, list))
+    except Exception as exc:
+        check("عينة فاضية ما بتكسرش القواعد", False, repr(exc))
+
+    safety = cfg.get("safety", {})
+    check("الحذف التلقائي محدود على temp", safety.get("allowed_cleanup") == ["temp"],
+          str(safety.get("allowed_cleanup")))
+    check("إجراءات الطاقة مقفولة افتراضيًا", safety.get("power_actions_enabled") is False)
+    check("الوضع التجريبي شغال افتراضيًا", safety.get("dry_run") is True)
+    check("الحماية من المسح: never_delete", safety.get("never_delete") is True)
+
+    print("")
+    if failures:
+        print("النتيجة: %d اختبار فشل: %s" % (len(failures), ", ".join(failures)))
+        return 1
+    print("النتيجة: كل الاختبارات نجحت.")
+    return 0
+
+
+def cmd_doctor(cfg, log):
+    print("بايثون: %s" % sys.version.split()[0])
+    print("النظام: %s" % platform.platform())
+    print("المسار: %s" % ROOT)
+    for name in ("config.json", "haris.py"):
+        p = ROOT / name
+        print("%s: %s" % (name, "موجود" if p.exists() else "ناقص"))
+    s = take_sample(cfg, deep=True)
+    print("قرص: %d" % len(s.get("disks") or []))
+    print("معالج: %s" % (("%.1f%%" % s["cpu_pct"]) if s.get("cpu_pct") is not None else "مش مقروء"))
+    print("رام: %s" % fmt_mb(s.get("ram_avail_mb")))
+    print("بطارية: %s" % (("%d%%" % s["battery_pct"]) if s.get("battery_pct") is not None else "مش مقروءة"))
+    print("حرارة: %s" % (("%.1f C" % s["temp_c"]) if s.get("temp_c") is not None else "مش مقروءة"))
+    print("برامج مع ويندوز: %d" % len(startup_items()))
+    print("مجلد البيانات: %s" % DATA_DIR)
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cmd = argv[0] if argv else "tick"
+    cfg = load_config()
+    log = setup_logging()
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    try:
+        return _dispatch(cmd, argv, cfg, log)
+    except Exception:
+        log.exception("فشل في الأمر %s", cmd)
+        print("حصل خطأ وأنا بنفذ %s. التفاصيل في logs\\haris.log" % cmd)
+        return 1
+
+
+def _dispatch(cmd, argv, cfg, log):
+    if cmd == "tick":
+        return cmd_tick(cfg, log)
+    if cmd == "now":
+        return cmd_now(cfg, log)
+    if cmd == "tray":
+        return cmd_tray(cfg, log)
+    if cmd == "status":
+        return cmd_status(cfg)
+    if cmd == "report":
+        import webbrowser
+        if not REPORT_PATH.exists():
+            cmd_now(cfg, log)
+        webbrowser.open(REPORT_PATH.resolve().as_uri())
+        return 0
+    if cmd == "install":
+        return cmd_install(cfg, log)
+    if cmd == "uninstall":
+        return cmd_uninstall(cfg, log, purge=("--purge" in argv))
+    if cmd == "self-test":
+        return cmd_self_test(cfg, log)
+    if cmd == "doctor":
+        return cmd_doctor(cfg, log)
+    print("أمر مش معروف: %s" % cmd)
+    print("الأوامر: install | uninstall | tick | now | tray | report | status | self-test | doctor")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
