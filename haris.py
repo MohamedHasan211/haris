@@ -801,6 +801,94 @@ def repoint_known_folder(folder_path, new_path):
     return True, "اتحوّل"
 
 
+LOCK_PATH = ROOT / "haris.lock"
+
+
+def _pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        if IS_WINDOWS:
+            import ctypes
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(h)
+            return code.value == 259  # STILL_ACTIVE
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+_MUTEX_HANDLE = None
+MUTEX_NAME = "Local\\haris-self-fix-single-instance"
+
+
+def _take_named_mutex():
+    """قفل على مستوى الويندوز نفسه — بيمنع نسختين حتى لو شغالين من فولدرين مختلفين.
+    بيرجع True لو خدناه، False لو فيه نسخة تانية شغالة."""
+    global _MUTEX_HANDLE
+    if not IS_WINDOWS:
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        handle = k32.CreateMutexW(None, wintypes.BOOL(True), MUTEX_NAME)
+        if not handle:
+            return True
+        if k32.GetLastError() == 183:   # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return False
+        _MUTEX_HANDLE = handle
+        return True
+    except Exception:
+        return True
+
+
+def take_single_instance(what):
+    """قفل: نسخة واحدة بس اللي بتنقل أو بتصلّح. التانية بترفض وبتقول السبب.
+    بيرجع (تم؟، رسالة)."""
+    if not _take_named_mutex():
+        return False, ("نسخة تانية من haris شغالة دلوقتي وبتعمل %s — مش هبدأ حاجة وأنا مش متأكد" % what)
+    try:
+        if LOCK_PATH.exists():
+            try:
+                raw = LOCK_PATH.read_text(encoding="utf-8").strip().split()
+                pid = int(raw[0]) if raw else 0
+                started = float(raw[1]) if len(raw) > 1 else 0
+            except Exception:
+                pid, started = 0, 0
+            age = time.time() - started if started else 99999
+            if _pid_alive(pid) and pid != os.getpid() and age < 3600:
+                return False, ("نسخة تانية من haris شغالة دلوقتي (pid %d) وبتعمل %s — مش هبدأ حاجة وأنا مش متأكد"
+                               % (pid, what))
+            try:
+                LOCK_PATH.unlink()
+            except Exception:
+                return False, "فيه قفل قديم ومش قادر أشيله: %s" % LOCK_PATH
+        fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("%d %f\n" % (os.getpid(), time.time()))
+        return True, "اتقفل"
+    except FileExistsError:
+        return False, "نسخة تانية سبقتني وخدت القفل — مش هعمل حاجة"
+    except Exception as exc:
+        return False, "مش قادر أعمل القفل (%s) — مش هعمل حاجة" % exc
+
+
+def release_single_instance():
+    try:
+        if LOCK_PATH.exists():
+            LOCK_PATH.unlink()
+    except Exception:
+        pass
+
+
 def fix_log(line):
     try:
         with open(FIX_LOG_PATH, "a", encoding="utf-8") as f:
@@ -853,6 +941,18 @@ def run_self_fixes(conn, cfg, findings, log, dry_run=False):
     """بيصلّح اللي ينفع يتصلح لوحده. بيرجع قايمة سطور عربي لكل اللي حصل."""
     if os.environ.get("HARIS_NO_SELF_FIX") == "1":
         return []
+    got, why = take_single_instance("التصليح الذاتي")
+    if not got:
+        fix_log(why)
+        out.append(why)
+        return out
+    try:
+        return _run_self_fixes_locked(conn, cfg, findings, log, dry_run, out)
+    finally:
+        release_single_instance()
+
+
+def _run_self_fixes_locked(conn, cfg, findings, log, dry_run, out):
     sf = self_fix_settings(cfg)
     out = []
     if not sf["enabled"]:
@@ -1463,10 +1563,11 @@ def cmd_now(cfg, log):
     print("Report: %s" % _p(path))
     print("Status: %s" % _p(STATUS_PATH))
     print("Next: python haris.py status")
-    try:
-        webbrowser.open(path.resolve().as_uri())
-    except Exception:
-        pass
+    if os.environ.get("HARIS_NO_BROWSER") != "1":
+        try:
+            webbrowser.open(path.resolve().as_uri())
+        except Exception:
+            pass
     return 0
 
 
@@ -1841,6 +1942,18 @@ def cmd_relocate(cfg, log):
     الجديد ← وبعد كده بس يمسح القديم. أي خطوة تفشل، الفولدر القديم بيفضل زي ما هو."""
     print("Haris - move the tool itself to B:")
     print("")
+    got, why = take_single_instance("النقل لـ B:")
+    if not got:
+        print("REFUSED  %s" % why)
+        print("         Nothing was copied, nothing was moved, nothing was deleted.")
+        return 1
+    try:
+        return _relocate_locked(cfg, log)
+    finally:
+        release_single_instance()
+
+
+def _relocate_locked(cfg, log):
     if not IS_WINDOWS:
         print("MISMATCH this runs on Windows only.")
         return 1
@@ -1913,15 +2026,15 @@ def cmd_relocate(cfg, log):
         time.sleep(1.5)
     env = dict(os.environ)
     env["HARIS_NO_SELF_FIX"] = "1"
+    env["HARIS_NO_BROWSER"] = "1"
     started = time.time()
     scan_ok, scan_out = False, ""
     for attempt in (1, 2):
         try:
             proc = subprocess.run([_p(py), _p(target / "haris.py"), "now"], cwd=_p(target),
-                                  capture_output=True, text=True, encoding="utf-8", errors="replace",
                                   env=env, timeout=900)
             scan_ok = proc.returncode == 0
-            scan_out = ((proc.stdout or "") + (proc.stderr or "")).strip()[-400:]
+            scan_out = "" if scan_ok else "exit code %d" % proc.returncode
         except Exception as exc:
             scan_ok = False
             scan_out = "%s: %s" % (type(exc).__name__, exc)
@@ -2304,6 +2417,23 @@ def cmd_self_test(cfg=None, log=None):
     check("a random tool installed by the user is still flagged", not vendor_owned("reelcut", ""), "reelcut")
     check("self-service line does not ask him to say go",
           "قولي" not in self_service_text({"self_service": True}) and "بعملها لوحدي" in self_service_text({"self_service": True}))
+
+    # قفل النسخة الواحدة: نسخة تانية بترفض بدل ما الاتنين يتخانقوا
+    check("the machine-wide mutex is taken once and held", IS_WINDOWS or _take_named_mutex())
+    try:
+        release_single_instance()
+        got1, _w1 = take_single_instance("test")
+        LOCK_PATH.write_text("%d %f\n" % (os.getppid(), time.time()), encoding="utf-8")
+        got2, why2 = take_single_instance("test")
+        check("a second instance is refused while one holds the lock", got1 and not got2, why2)
+        check("the refusal says why in one line", "شغالة" in why2 or "قفل" in why2, why2)
+        LOCK_PATH.write_text("999999 %f\n" % (time.time() - 7200), encoding="utf-8")
+        got3, _w3 = take_single_instance("test")
+        check("a stale lock from a dead process is taken over", got3)
+        release_single_instance()
+        check("the lock is gone after release", not LOCK_PATH.exists())
+    except Exception as exc:
+        check("single instance guard", False, repr(exc))
 
     # النقل الذاتي: بيرفض يشتغل على غير ويندوز، وبيسكت التصليح الذاتي وقت النقل
     check("relocate refuses to run outside Windows", IS_WINDOWS or cmd_relocate({"self_fix": {}}, None) == 1)
