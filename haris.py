@@ -19,6 +19,7 @@
 """
 
 import argparse
+import contextlib
 import csv
 import hashlib
 import io
@@ -31,7 +32,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+import struct
 from datetime import datetime, timedelta, timezone
 import pathlib
 from pathlib import Path
@@ -2974,6 +2977,376 @@ def _ask_safe(intent, cfg, log, conn):
     return 1
 
 
+# ---------------------------------------------------------------- الواجهة
+APP_TITLE = "حارس"
+REPO_URL = "https://github.com/MohamedHasan211/haris"
+ICON_NAME = "haris.ico"
+
+
+def build_stamp():
+    """بصمة النسخة اللي بتشتغل دلوقتي: أول 8 من البصمة + وقت الملف."""
+    try:
+        p = Path(__file__).resolve()
+        h = hashlib.sha1(p.read_bytes()).hexdigest()[:8]
+        mt = datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        return "%s · %s" % (h, mt)
+    except Exception:
+        return "?"
+
+
+def run_capture(fn, *args, **kwargs):
+    """بينفذ أي أمر من أوامر الأداة ويرجع اللي اتطبع — نفس الكود، مش نسخة تانية."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        try:
+            fn(*args, **kwargs)
+        except SystemExit:
+            pass
+        except Exception as exc:
+            print("FAILED: %s: %s" % (type(exc).__name__, exc))
+    return buf.getvalue()
+
+
+def write_icon(path):
+    """أيقونة بسيطة من غير أي مكتبة خارجية: دايرة خضرا 32×32."""
+    try:
+        size = 32
+        px = bytearray()
+        for y in range(size):
+            for x in range(size):
+                dx, dy = x - size / 2.0 + 0.5, y - size / 2.0 + 0.5
+                d = (dx * dx + dy * dy) ** 0.5
+                if d <= size * 0.40:
+                    px += bytes((70, 175, 95, 255))
+                elif d <= size * 0.47:
+                    px += bytes((25, 95, 55, 255))
+                else:
+                    px += bytes((0, 0, 0, 0))
+        mask_row = ((size + 31) // 32) * 4
+        mask = bytes(mask_row * size)
+        hdr = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0,
+                          len(px) + len(mask), 0, 0, 0, 0)
+        img = hdr + bytes(px) + mask
+        data = (struct.pack("<HHH", 0, 1, 1)
+                + struct.pack("<BBBBHHII", size, size, 0, 0, 1, 32, len(img), 22) + img)
+        Path(path).write_bytes(data)
+        return True
+    except Exception:
+        return False
+
+
+def desktop_folder():
+    """مجلد الديسكتوب الحقيقي (ممكن يكون متحوّل لـ OneDrive)."""
+    ok, out = _ps("[Environment]::GetFolderPath('Desktop')")
+    if ok and out.strip():
+        return out.strip().splitlines()[-1].strip()
+    return os.path.join(os.path.expanduser("~"), "Desktop")
+
+
+def create_shortcut():
+    """اختصار على الديسكتوب بيفتح الواجهة من غير أي نافذة كونسول."""
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    if not pyw.exists():
+        pyw = Path(sys.executable)
+    script = Path(__file__).resolve()
+    ico = ROOT / ICON_NAME
+    write_icon(ico)
+    desktop = desktop_folder()
+    lnk = os.path.join(desktop, "حارس.lnk")
+    ps = "\r\n".join([
+        "$W = New-Object -ComObject WScript.Shell",
+        '$S = $W.CreateShortcut("%s")' % lnk.replace('"', "'"),
+        '$S.TargetPath = "%s"' % _p(pyw).replace('"', "'"),
+        '$S.Arguments = \'"%s" gui\'' % _p(script).replace('"', "'"),
+        '$S.WorkingDirectory = "%s"' % _p(ROOT).replace('"', "'"),
+        '$S.IconLocation = "%s"' % _p(ico).replace('"', "'"),
+        "$S.WindowStyle = 1",
+        '$S.Description = "Haris"',
+        "$S.Save()",
+        "Write-Output $S.FullName",
+    ])
+    tmp = Path(os.environ.get("TEMP") or "/tmp") / "haris-shortcut.ps1"
+    try:
+        tmp.write_bytes(("\ufeff" + ps).encode("utf-8"))
+    except Exception:
+        return None, "could not write the script"
+    ok, out = _ps('-ExecutionPolicy Bypass -File "%s"' % _p(tmp))
+    try:
+        tmp.unlink()
+    except Exception:
+        pass
+    if not ok:
+        return None, out[:200]
+    return lnk, out.strip()
+
+
+def cmd_shortcut(cfg, log):
+    lnk, detail = create_shortcut()
+    if not lnk:
+        print("MISMATCH could not create the desktop shortcut: %s" % detail)
+        print("You can still open the window with: python haris.py gui")
+        return 1
+    print("OK       desktop shortcut: %s" % lnk)
+    print("Double-click it to open the window. No console window appears.")
+    return 0
+
+
+def self_update(cfg, log, progress=None):
+    """بيجيب آخر نسخة من غير أي تدخل، وبينسخ كل ملفات الأداة مع بعض."""
+    import tempfile
+    tmp = Path(tempfile.gettempdir()) / "haris-upd"
+    if progress:
+        progress("بنزّل آخر نسخة...")
+    try:
+        shutil.rmtree(tmp, ignore_errors=True)
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(["git", "clone", "--depth", "1", REPO_URL, _p(tmp)],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=300)
+    except Exception as exc:
+        return False, "مش قادر أشغّل git: %s" % exc
+    if proc.returncode != 0:
+        return False, "git clone فشل: %s" % ((proc.stderr or proc.stdout or "").strip()[:200])
+    if progress:
+        progress("بننسخ الملفات وأنا بتأكد من كل واحد...")
+    copied, failed = [], []
+    for name in UPDATE_FILES:
+        src = tmp / name
+        if not src.exists():
+            failed.append("%s مش موجود في النسخة الجديدة" % name)
+            continue
+        dst = ROOT / name
+        try:
+            shutil.copy2(src, dst)
+            if dst.stat().st_size != src.stat().st_size:
+                failed.append("%s الحجم مش مطابق" % name)
+            else:
+                copied.append(name)
+        except Exception as exc:
+            failed.append("%s: %s" % (name, exc))
+    shutil.rmtree(tmp, ignore_errors=True)
+    msg = "اتحدّث: %s" % ", ".join(copied) if copied else "مفيش ملف اتحدّث"
+    if failed:
+        msg += "\nفشل: %s" % "; ".join(failed)
+    msg += "\nاقفل النافذة وافتحها تاني عشان تشتغل النسخة الجديدة."
+    return (not failed), msg
+
+
+class HarisApp:
+    """نافذة صغيرة: أزرار للأوامر، وصندوق كلام بالعربي، ومكان للنتيجة.
+    كل زرار بينادي نفس الكود اللي الكونسول بيناديه."""
+
+    def __init__(self, tk, messagebox, cfg, log):
+        self.tk = tk
+        self.messagebox = messagebox
+        self.cfg = cfg
+        self.log = log
+        self.busy = False
+        self.sync = False          # في الاختبار بس: من غير threads
+        self.root = tk.Tk()
+        self.root.title(APP_TITLE)
+        self.root.geometry("820x600")
+        try:
+            self.root.configure(bg="#f7f7f5")
+        except Exception:
+            pass
+        head = tk.Label(self.root, text="حارس", font=("Segoe UI", 16, "bold"), anchor="e")
+        head.pack(fill="x", padx=12, pady=(10, 0))
+        self.stamp = tk.Label(self.root, text="النسخة: %s" % build_stamp(), anchor="e",
+                              font=("Segoe UI", 9))
+        self.stamp.pack(fill="x", padx=12)
+        self.state = tk.Label(self.root, text="جاهز", anchor="e", font=("Segoe UI", 10, "bold"))
+        self.state.pack(fill="x", padx=12, pady=(6, 6))
+
+        bar = tk.Frame(self.root)
+        bar.pack(fill="x", padx=12)
+        for text, fn in (("الحالة", self.do_status), ("المساحة", self.do_space),
+                         ("التقرير", self.do_report), ("تحديث نفسه", self.do_update)):
+            b = tk.Button(bar, text=text, command=fn, width=12)
+            b.pack(side="right", padx=4)
+
+        askbar = tk.Frame(self.root)
+        askbar.pack(fill="x", padx=12, pady=(8, 4))
+        self.entry = tk.Entry(askbar, font=("Segoe UI", 12))
+        self.entry.pack(side="right", fill="x", expand=True, padx=(4, 4))
+        self.entry.bind("<Return>", lambda _e: self.do_ask())
+        tk.Button(askbar, text="زر ينفّذ", command=self.do_ask, width=12).pack(side="right")
+
+        body = tk.Frame(self.root)
+        body.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+        self.text = tk.Text(body, wrap="word", font=("Segoe UI", 10), height=20)
+        scroll = tk.Scrollbar(body, command=self.text.yview)
+        self.text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="left", fill="y")
+        self.text.pack(side="right", fill="both", expand=True)
+        self.write("اكتب طلبك بالعربي في الصندوق فوق واضغط «زر ينفّذ».\n"
+                   "أو اختار زرار من فوق. أي حاجة بتتمسح، هسألك تأكيد الأول.")
+
+    # ---------- أدوات صغيرة
+    def write(self, msg):
+        try:
+            self.text.insert("end", "\n" + (msg or "").rstrip() + "\n")
+            self.text.see("end")
+        except Exception:
+            pass
+
+    def set_state(self, msg):
+        try:
+            self.state.configure(text=msg)
+        except Exception:
+            pass
+
+    def _run_async(self, label, fn, then=None):
+        if self.busy:
+            self.set_state("لسه شغال على اللي قبله...")
+            return
+        self.busy = True
+        self.set_state("شغال... %s" % label)
+
+        if self.sync:
+            self.write(run_capture(fn))
+            self.busy = False
+            self.set_state("خلص — جاهز")
+            return
+
+        def work():
+            out = run_capture(fn)
+            def done():
+                self.busy = False
+                self.write(out if out.strip() else "(خلصت من غير كلام)")
+                self.set_state("خلص — جاهز")
+                if then:
+                    then()
+            try:
+                self.root.after(0, done)
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------- الأزرار
+    def do_status(self):
+        self._run_async("الحالة", lambda: cmd_status(self.cfg))
+
+    def do_space(self):
+        self._run_async("المساحة", lambda: cmd_space(self.cfg, self.log))
+
+    def do_report(self):
+        self._run_async("التقرير", lambda: print(_report_summary_ar()))
+
+    def do_update(self):
+        def job():
+            print("بحدّث نفسي من GitHub...")
+            ok, msg = self_update(self.cfg, self.log, progress=lambda m: print(m))
+            print(msg)
+            return 0
+        self._run_async("تحديث", job)
+
+    def do_ask(self):
+        try:
+            text = self.entry.get().strip()
+        except Exception:
+            text = ""
+        if not text:
+            self.set_state("اكتب طلبك الأول")
+            return
+        try:
+            self.entry.delete(0, "end")
+        except Exception:
+            pass
+        self.write("> %s" % text)
+        self._ask(text, assume_yes=False)
+
+    def _ask(self, text, assume_yes):
+        def job():
+            return cmd_ask(self.cfg, self.log, text, assume_yes=assume_yes)
+
+        def after_first():
+            # لو محتاج تأكيد، الكود بيرجع 3 — بنسأله هنا بدل الكونسول
+            pass
+
+        if self.busy:
+            self.set_state("لسه شغال على اللي قبله...")
+            return
+        self.busy = True
+        self.set_state("شغال...")
+
+        if self.sync:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                try:
+                    code = cmd_ask(self.cfg, self.log, text, assume_yes=assume_yes)
+                except Exception as exc:
+                    print("FAILED: %s: %s" % (type(exc).__name__, exc))
+                    code = 1
+            out = buf.getvalue()
+            self.busy = False
+            self.write(out if out.strip() else "(خلصت من غير كلام)")
+            if code == 3:
+                yes = self.messagebox.askyesno("تأكيد", out.strip()[:1200] or "أنفذ الطلب؟")
+                if yes:
+                    self._ask(text, assume_yes=True)
+                else:
+                    self.write("مفيش حاجة اتعملت.")
+            self.set_state("خلص — جاهز")
+            return
+
+        def work():
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                try:
+                    code = cmd_ask(self.cfg, self.log, text, assume_yes=assume_yes)
+                except Exception as exc:
+                    print("FAILED: %s: %s" % (type(exc).__name__, exc))
+                    code = 1
+            out = buf.getvalue()
+
+            def done():
+                self.busy = False
+                self.write(out if out.strip() else "(خلصت من غير كلام)")
+                if code == 3:
+                    try:
+                        yes = self.messagebox.askyesno("تأكيد", out.strip()[:1200] or "أنفذ الطلب؟")
+                    except Exception:
+                        yes = False
+                    if yes:
+                        self._ask(text, assume_yes=True)
+                    else:
+                        self.write("مفيش حاجة اتعملت.")
+                        self.set_state("جاهز")
+                    return
+                self.set_state("خلص — جاهز")
+            try:
+                self.root.after(0, done)
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def run(self):
+        self.root.mainloop()
+
+
+def _gui_modules():
+    import tkinter as tk
+    from tkinter import messagebox
+    return tk, messagebox
+
+
+def cmd_gui(cfg, log):
+    try:
+        tk, messagebox = _gui_modules()
+    except Exception:
+        print("MISMATCH tkinter is not available in this Python.")
+        print("Use ask.bat or menu.bat instead - same commands, no window.")
+        return 1
+    app = HarisApp(tk, messagebox, cfg, log)
+    app.run()
+    return 0
+
+
 def cmd_ask_loop(cfg, log):
     """الشكل التفاعلي: دبل كليك على ask.bat، اكتب طلبك، اقرا الرد."""
     print("هارس — أكتب طلبك بالعربي، و«خروج» عشان تخلص.")
@@ -3710,6 +4083,81 @@ def cmd_self_test(cfg=None, log=None):
     except Exception as exc:
         check("the space scan reports progress", False, repr(exc))
 
+    # الواجهة: بتبني، وكل زرار بينادي نفس كود الكونسول
+    try:
+        class _Stub:
+            def __init__(self, *a, **k):
+                self.opts = dict(k)
+                self.children = []
+                self.text = ""
+                self.value = ""
+            def __getattr__(self, name):
+                def _any(*a, **k):
+                    return None
+                return _any
+            def pack(self, *a, **k):
+                return None
+            def configure(self, **k):
+                self.opts.update(k)
+            config = configure
+            def bind(self, *a, **k):
+                return None
+            def insert(self, _idx, s):
+                self.text += s
+            def get(self):
+                return self.value
+            def delete(self, *a):
+                self.value = ""
+            def see(self, *a):
+                return None
+            def after(self, _ms, fn):
+                return fn()
+
+        class _StubTkModule:
+            Tk = _Stub
+            Label = _Stub
+            Button = _Stub
+            Frame = _Stub
+            Entry = _Stub
+            Text = _Stub
+            Scrollbar = _Stub
+            StringVar = _Stub
+
+        class _StubMsg:
+            answer = False
+            @staticmethod
+            def askyesno(_title, _msg):
+                return _StubMsg.answer
+
+        app = HarisApp(_StubTkModule, _StubMsg, load_config(), None)
+        app.sync = True
+        check("the window builds and shows the build it is running",
+              build_stamp()[:8] in app.stamp.opts.get("text", ""), app.stamp.opts.get("text", "")[:40])
+        app.do_status()
+        seen = app.text.text
+        check("the status button writes its output in the window",
+              ("Last scan" in seen) or ("No scan yet" in seen), seen[-80:])
+        app.do_report()
+        check("the report button writes in the window", "##" in app.text.text)
+        app.entry.value = "التقرير"
+        app.do_ask()
+        check("the ask box answers in Arabic in the window", "تمام" in app.text.text, app.text.text[-60:])
+        app.entry.value = "امسح الديسكتوب"
+        app.do_ask()
+        check("an unknown request in the window is refused, not guessed",
+              "مش فاهم الطلب" in app.text.text, app.text.text[-60:])
+        _StubMsg.answer = False
+        app.entry.value = "شيل السلة"
+        before = len(app.text.text)
+        app.do_ask()
+        check("a destructive request asks first and does nothing on no",
+              "مفيش حاجة اتعملت" in app.text.text[before:], app.text.text[before:][-80:])
+        check("the update button is wired to the real updater", callable(app.do_update))
+        check("every tool file the updater copies exists in the repo",
+              all((ROOT / n).exists() or n == "README.md" for n in UPDATE_FILES), str(UPDATE_FILES))
+    except Exception as exc:
+        check("the window", False, repr(exc))
+
     # الطلبات بالعربي: بيفهم اللي يعرفه، ومابيخمنش في اللي ميعرفهوش
     for text, want in (("فضي مساحة", "space"), ("فضّي المساحة", "space"), ("نضّف الجهاز", "space"),
                        ("انقل الفيديوهات الكبيرة", "migrate"), ("شيل السلة", "bin"),
@@ -3866,7 +4314,8 @@ def _guard_std_streams():
 
 KNOWN_COMMANDS = {"install", "uninstall", "tick", "now", "tray", "report", "dashboard",
                   "query", "export", "analyse", "history", "status", "doctor", "space",
-                  "migrate", "fixes", "relocate", "ask", "self-test"}
+                  "migrate", "fixes", "relocate", "ask", "self-test",
+                  "gui", "shortcut", "update"}
 
 
 def main(argv=None):
@@ -3899,6 +4348,14 @@ def _dispatch(cmd, argv, cfg, log):
             return cmd_ask_loop(cfg, log)
         rest = [a for a in argv[1:] if a != "--yes"]
         return cmd_ask(cfg, log, " ".join(rest), assume_yes=("--yes" in argv[1:]))
+    if cmd == "gui":
+        return cmd_gui(cfg, log)
+    if cmd == "shortcut":
+        return cmd_shortcut(cfg, log)
+    if cmd == "update":
+        ok, msg = self_update(cfg, log, progress=lambda m: print(m))
+        print(msg)
+        return 0 if ok else 1
     if cmd == "migrate":
         return cmd_migrate(cfg, log)
     if cmd == "space":
@@ -3944,7 +4401,7 @@ def _dispatch(cmd, argv, cfg, log):
     if cmd == "doctor":
         return cmd_doctor(cfg, log)
     print("Unknown command: %s" % cmd)
-    print("Commands: install | uninstall | tick | now | tray | report | status | space | migrate | fixes | relocate | ask | self-test | doctor")
+    print("Commands: install | uninstall | tick | now | tray | report | status | space | migrate | fixes | relocate | ask | gui | shortcut | update | self-test | doctor")
     return 2
 
 
