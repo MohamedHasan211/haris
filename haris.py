@@ -1331,7 +1331,16 @@ def cmd_doctor(cfg, log):
     return 0
 
 
+def _guard_std_streams():
+    """pythonw ما عندوش stdout؛ print() عليه بيوقع. بنحوّله لـ devnull."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
 def main(argv=None):
+    _guard_std_streams()
     argv = list(sys.argv[1:] if argv is None else argv)
     cmd = argv[0] if argv else "tick"
     cfg = load_config()
