@@ -20,6 +20,7 @@
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -60,9 +61,12 @@ DEFAULT_CONFIG = {
         "idle_minutes_before_sleep": 45,
         "refuse_power_if_running": ["reelcut.py", "marsad.py", "ffmpeg", "python.exe", "pythonw.exe"],
     },
+    "migrate": {
+        "hash_min_mb": 16,
+    },
     "space": {
         "temp_older_hours": 24,
-        "recycle_bin_days": 14,
+        "recycle_bin_days": 0,
         "budget_seconds": 90,
     },
     "self_fix": {
@@ -2501,6 +2505,266 @@ def run_plan_item(cfg, log, n):
     return 0
 
 
+# ---------------------------------------------------------------- نقل محتوى لـ B:
+MOVE_STATE_PATH = DATA_DIR / "move_last.json"
+MOVE_START = "<!-- move:start -->"
+MOVE_END = "<!-- move:end -->"
+
+
+def _sha1_file(path, chunk=4 * 1024 * 1024):
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        while True:
+            block = f.read(chunk)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
+def _free_name(dst):
+    """اسم جديد من غير ما نغطي حاجة موجودة."""
+    base, ext = os.path.splitext(dst)
+    n = 1
+    while True:
+        cand = "%s_%d%s" % (base, n, ext)
+        if not os.path.exists(cand):
+            return cand
+        n += 1
+
+
+def _copy_one(sp, dp, hash_min_bytes, stats):
+    """بينسخ ملف واحد ويتحقق منه. بيرجع (تم؟، بايت، سبب لو فشل)."""
+    try:
+        size = os.path.getsize(sp)
+    except OSError as exc:
+        return False, 0, "مش قادر أقرا الملف: %s" % exc
+    if os.path.exists(dp):
+        try:
+            if os.path.getsize(dp) == size:
+                if size < hash_min_bytes or _sha1_file(dp) == _sha1_file(sp):
+                    return "dup", size, "موجود بالفعل بنفس الحجم"
+        except OSError:
+            pass
+        dp = _free_name(dp)
+        stats["renamed"].append(dp)
+    try:
+        os.makedirs(os.path.dirname(dp), exist_ok=True)
+    except OSError as exc:
+        return False, 0, "مش قادر أعمل الفولدر: %s" % exc
+    try:
+        shutil.copy2(sp, dp)
+    except OSError as exc:
+        return False, 0, "مش قادر أنسخ (مستخدم؟): %s" % exc
+    try:
+        if os.path.getsize(dp) != size:
+            os.remove(dp)
+            return False, 0, "الحجم على B: مش زي الأصل"
+        if size >= hash_min_bytes:
+            if _sha1_file(sp) != _sha1_file(dp):
+                os.remove(dp)
+                return False, 0, "البصمة مش مطابقة"
+    except OSError as exc:
+        return False, 0, "التحقق فشل: %s" % exc
+    return True, size, ""
+
+
+def move_contents_verified(src, dst_root, log, hash_min_mb=16.0, progress=None):
+    """بينقل محتوى فولدر لفولدر تاني: ملف ملف، بيتحقق، وبعدين بيمسح الأصل.
+    مابيغطيش ملف موجود، ومابيمسحش ملف مش متحقق."""
+    stats = {"src": src, "dst": dst_root, "files_moved": 0, "bytes_moved": 0,
+             "files_skipped": 0, "skipped": [], "renamed": [], "dupes": 0, "errors": []}
+    hash_min = float(hash_min_mb) * 1024 * 1024
+    if not os.path.isdir(src):
+        stats["errors"].append("الفولدر مش موجود: %s" % src)
+        return stats
+    try:
+        os.makedirs(dst_root, exist_ok=True)
+    except OSError as exc:
+        stats["errors"].append("مش قادر أعمل %s: %s" % (dst_root, exc))
+        return stats
+    plan = []
+    for cur, _dirs, files in os.walk(src):
+        for name in files:
+            sp = os.path.join(cur, name)
+            rel = os.path.relpath(sp, src)
+            plan.append((sp, os.path.join(dst_root, rel)))
+    for sp, dp in plan:
+        ok, size, why = _copy_one(sp, dp, hash_min, stats)
+        if ok == "dup":
+            stats["dupes"] += 1
+            try:
+                os.remove(sp)
+                stats["files_moved"] += 1
+                stats["bytes_moved"] += size
+            except OSError:
+                stats["files_skipped"] += 1
+                stats["skipped"].append("%s — موجود على B: بس مش قادر أمسح الأصل" % sp)
+            continue
+        if not ok:
+            stats["files_skipped"] += 1
+            stats["skipped"].append("%s — %s" % (sp, why))
+            continue
+        try:
+            os.remove(sp)
+        except OSError as exc:
+            stats["files_skipped"] += 1
+            stats["skipped"].append("%s — اتنسخ بس مش قادر أمسح الأصل: %s" % (sp, exc))
+            continue
+        stats["files_moved"] += 1
+        stats["bytes_moved"] += size
+        if progress:
+            progress(stats)
+    # فولدرات فاضية في الأصل
+    for cur, dirs, files in os.walk(src, topdown=False):
+        for d in dirs:
+            dp = os.path.join(cur, d)
+            try:
+                if not os.listdir(dp):
+                    os.rmdir(dp)
+            except OSError:
+                pass
+    return stats
+
+
+def move_section_ar(moves, bin_freed, free_before, free_after):
+    add = []
+    add.append("## اللي نقلته لـ B:")
+    add.append("")
+    if bin_freed:
+        add.append("- سلة المحذوفات: اتنضفت بالكامل — **%s**." % fmt_gb(bin_freed))
+    total_gb = sum(m["bytes_moved"] for m in moves) / float(GB)
+    total_files = sum(m["files_moved"] for m in moves)
+    add.append("- النقل: **%s** في **%s ملف**." % (fmt_gb(total_gb * GB), fmt_num_i(total_files)))
+    if free_before is not None and free_after is not None:
+        add.append("- فاضي على C: كان %s وبقى **%s**." % (fmt_free_gb(free_before), fmt_free_gb(free_after)))
+    add.append("")
+    add.append("| من | إلى | اتنقل | فشل |")
+    add.append("|---|---|---|---|")
+    for m in moves:
+        add.append("| `%s` | `%s` | %s (%s ملف) | %s |"
+                   % (m["src"], m["dst"], fmt_gb(m["bytes_moved"]), fmt_num_i(m["files_moved"]),
+                      fmt_num_i(m["files_skipped"])))
+    skipped = [(m["src"], x) for m in moves for x in m["skipped"]]
+    if skipped:
+        add.append("")
+        add.append("**فضل في مكانه (مش هلمسه):**")
+        add.append("")
+        for _src, line in skipped[:10]:
+            add.append("- `%s`" % line)
+    renamed = [x for m in moves for x in m["renamed"]]
+    if renamed:
+        add.append("")
+        add.append("**اتغيّر اسمه على B: عشان كان فيه ملف تاني بنفس الاسم:**")
+        add.append("")
+        for line in renamed[:10]:
+            add.append("- `%s`" % line)
+    add.append("")
+    return "\n".join(add)
+
+
+def save_move_state(moves, bin_freed, free_before, free_after):
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        MOVE_STATE_PATH.write_text(json.dumps(
+            {"moves": moves, "bin_freed": bin_freed, "free_before": free_before,
+             "free_after": free_after, "ts": iso()}, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def update_latest_move():
+    try:
+        d = json.loads(MOVE_STATE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    block = (MOVE_START + "\n" + move_section_ar(d.get("moves") or [], d.get("bin_freed") or 0,
+                                                  d.get("free_before"), d.get("free_after"))
+             + MOVE_END + "\n")
+    try:
+        text = LATEST_PATH.read_text(encoding="utf-8") if LATEST_PATH.exists() else ""
+    except Exception:
+        text = ""
+    if MOVE_START in text and MOVE_END in text:
+        text = text.split(MOVE_START)[0] + block + text.split(MOVE_END)[-1]
+    else:
+        text = text.rstrip() + "\n\n" + block
+    try:
+        LATEST_PATH.write_text(text, encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def cmd_migrate(cfg, log):
+    """بيفضي سلة المحذوفات، وبينقل محتوى الفيديوهات والتنزيلات لـ B:، وبيتحقق من كل ملف."""
+    print("Haris - free C: by moving to B:")
+    print("")
+    got, why = take_single_instance("النقل لـ B:")
+    if not got:
+        print("REFUSED  %s" % why)
+        return 1
+    try:
+        return _migrate_locked(cfg, log)
+    finally:
+        release_single_instance()
+
+
+def _migrate_locked(cfg, log):
+    mc = cfg.get("migrate") or {}
+    hash_min = float(mc.get("hash_min_mb", 16))
+    home = os.path.expanduser("~")
+    pairs = mc.get("pairs") or [
+        {"src": os.path.join(home, "Videos"), "dst": "B:\\Videos"},
+        {"src": os.path.join(home, "Downloads"), "dst": "B:\\Downloads"},
+    ]
+    free_before = _free_gb("C:\\")
+    bin_freed = 0
+    print("1/3 emptying the Recycle Bin...")
+    for t in _space_targets():
+        if t[0] == "recycle" and os.path.isdir(t[2]):
+            bin_freed, removed, failed = _purge(t[2], 0)
+            print("OK       Recycle Bin: %s (%s files)" % (fmt_gb(bin_freed), fmt_num_i(removed)))
+            break
+    moves = []
+    last = [0.0]
+    for idx, pair in enumerate(pairs, start=1):
+        src, dst = pair["src"], pair["dst"]
+        print("2/3 moving contents of %s to %s ..." % (src, dst))
+        if not os.path.isdir(src):
+            print("NOTE     %s is not there, skipped" % src)
+            moves.append({"src": src, "dst": dst, "files_moved": 0, "bytes_moved": 0,
+                          "files_skipped": 0, "skipped": [], "renamed": [], "dupes": 0, "errors": ["مش موجود"]})
+            continue
+
+        def progress(st):
+            gb = st["bytes_moved"] / float(GB)
+            if gb - last[0] >= 0.5:
+                last[0] = gb
+                print("         %s moved, %s files, %s skipped"
+                      % (fmt_gb(st["bytes_moved"]), fmt_num_i(st["files_moved"]), fmt_num_i(st["files_skipped"])))
+
+        st = move_contents_verified(src, dst, log, hash_min_mb=hash_min, progress=progress)
+        moves.append(st)
+        print("OK       %s -> %s: %s in %s files, %s skipped"
+              % (src, dst, fmt_gb(st["bytes_moved"]), fmt_num_i(st["files_moved"]), fmt_num_i(st["files_skipped"])))
+        for line in st["skipped"][:5]:
+            print("         kept: %s" % line[:160])
+    free_after = _free_gb("C:\\")
+    save_move_state(moves, bin_freed, free_before, free_after)
+    update_latest_move()
+    total_gb = sum(m["bytes_moved"] for m in moves) / float(GB)
+    total_files = sum(m["files_moved"] for m in moves)
+    skipped = sum(m["files_skipped"] for m in moves)
+    print("3/3 done")
+    print("")
+    print("Moved %s in %s files. Skipped %s." % (fmt_gb(total_gb * GB), fmt_num_i(total_files), fmt_num_i(skipped)))
+    print("Recycle Bin freed %s." % fmt_gb(bin_freed))
+    print("Free on C: %s before, %s now." % (fmt_free_gb(free_before), fmt_free_gb(free_after)))
+    print("Report: %s" % _p(LATEST_PATH))
+    return 0
+
+
 def cmd_space(cfg, log, clean=True):
     print("Haris - space on C:")
     print("")
@@ -3071,6 +3335,51 @@ def cmd_self_test(cfg=None, log=None):
     except Exception as exc:
         check("space job", False, repr(exc))
 
+    # النقل لـ B: محتوى الفولدر — بيتحقق، ومابيغطيش، ومابيمسحش اللي مش متحقق
+    try:
+        import tempfile as _tf2
+        base = _tf2.mkdtemp()
+        src = os.path.join(base, "C", "Videos"); os.makedirs(os.path.join(src, "sub"))
+        for name, size in (("a.mp4", 300000), ("sub/c.mp4", 200000)):
+            with open(os.path.join(src, name), "wb") as fh:
+                fh.write(os.urandom(size))
+        dst = os.path.join(base, "B", "Videos")
+        st = move_contents_verified(src, dst, None, hash_min_mb=0.001)
+        check("moving contents keeps the tree and removes the source",
+              st["files_moved"] == 2 and os.path.exists(os.path.join(dst, "sub", "c.mp4"))
+              and not os.listdir(src), "%s %s" % (st["files_moved"], st["skipped"]))
+        s2 = os.path.join(base, "C", "Downloads"); os.makedirs(s2)
+        d2 = os.path.join(base, "B", "Downloads"); os.makedirs(d2)
+        with open(os.path.join(s2, "setup.exe"), "wb") as fh:
+            fh.write(os.urandom(40000))
+        with open(os.path.join(d2, "setup.exe"), "wb") as fh:
+            fh.write(os.urandom(40000))   # نفس الحجم، بصمة مختلفة
+        st2 = move_contents_verified(s2, d2, None, hash_min_mb=0.001)
+        check("an existing file at the destination is never overwritten",
+              st2["renamed"] and os.path.exists(os.path.join(d2, "setup_1.exe")), str(st2["renamed"]))
+        s3 = os.path.join(base, "C", "Pics"); os.makedirs(s3)
+        d3 = os.path.join(base, "B", "Pics"); os.makedirs(d3)
+        with open(os.path.join(s3, "x.jpg"), "wb") as fh:
+            fh.write(b"q" * 5000)
+        with open(os.path.join(d3, "x.jpg"), "wb") as fh:
+            fh.write(b"q" * 5000)   # نسخة مطابقة
+        st3 = move_contents_verified(s3, d3, None, hash_min_mb=0.001)
+        check("an identical file at the destination is not duplicated",
+              st3["dupes"] == 1 and not os.listdir(s3), str(st3))
+        s4 = os.path.join(base, "C", "Locked"); os.makedirs(s4)
+        locked = os.path.join(s4, "held.bin")
+        with open(locked, "wb") as fh:
+            fh.write(b"L" * 1000)
+        os.chmod(locked, 0)
+        st4 = move_contents_verified(s4, os.path.join(base, "B", "Locked"), None, hash_min_mb=0.001)
+        os.chmod(locked, 0o644)
+        check("a file it cannot copy stays where it is and is listed",
+              st4["files_skipped"] == 1 and os.path.exists(locked) and st4["skipped"], str(st4["skipped"])[:60])
+        import shutil as _sh3
+        _sh3.rmtree(base, ignore_errors=True)
+    except Exception as exc:
+        check("move contents to B:", False, repr(exc))
+
     # قفل النسخة الواحدة: نسخة تانية بترفض بدل ما الاتنين يتخانقوا
     check("the machine-wide mutex is taken once and held", IS_WINDOWS or _take_named_mutex())
     try:
@@ -3190,6 +3499,8 @@ def _dispatch(cmd, argv, cfg, log):
         return cmd_tick(cfg, log)
     if cmd == "now":
         return cmd_now(cfg, log)
+    if cmd == "migrate":
+        return cmd_migrate(cfg, log)
     if cmd == "space":
         if "--do" in sys.argv:
             try:
@@ -3226,7 +3537,7 @@ def _dispatch(cmd, argv, cfg, log):
     if cmd == "doctor":
         return cmd_doctor(cfg, log)
     print("Unknown command: %s" % cmd)
-    print("Commands: install | uninstall | tick | now | tray | report | status | space | fixes | relocate | self-test | doctor")
+    print("Commands: install | uninstall | tick | now | tray | report | status | space | migrate | fixes | relocate | self-test | doctor")
     return 2
 
 
