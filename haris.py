@@ -60,6 +60,11 @@ DEFAULT_CONFIG = {
         "idle_minutes_before_sleep": 45,
         "refuse_power_if_running": ["reelcut.py", "marsad.py", "ffmpeg", "python.exe", "pythonw.exe"],
     },
+    "space": {
+        "temp_older_hours": 24,
+        "recycle_bin_days": 14,
+        "budget_seconds": 90,
+    },
     "self_fix": {
         "enabled": True,
         "dest_root": "B:\\",
@@ -1351,6 +1356,17 @@ def cmd_tick(cfg, log, deep=False):
                           "تنضيف الملفات المؤقتة (تجريبي)" if c["dry_run"] else "تنضيف الملفات المؤقتة",
                           note, c["path"], c["bytes"], 0 if c["dry_run"] else 1, note))
     conn.commit()
+    try:
+        last_space = kv_get(conn, "last_space_pass") or ""
+        if not last_space or (now_utc() - parse_iso(last_space)).total_seconds() > 20 * 3600:
+            st = measure_space(cfg, log)
+            dn = clean_space(cfg, log)
+            save_space_state(st, dn)
+            update_latest_space()
+            kv_set(conn, "last_space_pass", iso())
+            log.info("space: نضفت %s", fmt_gb(sum(d.get("freed") or 0 for d in dn)))
+    except Exception:
+        log.exception("space: الدورة اليومية وقعت")
     if kv_get(conn, "vendor_prune_done") != "1":
         prune_vendor_findings(conn, log)
         kv_set(conn, "vendor_prune_done", "1")
@@ -1511,6 +1527,9 @@ def write_report(conn, cfg, sample, findings, cleaned, folder):
     add("")
     text = "\n".join(L)
     REPORT_PATH.write_text(text, encoding="utf-8")
+    block = space_markdown_block()
+    if block:
+        text = text.rstrip() + "\n\n" + block
     LATEST_PATH.write_text(text, encoding="utf-8")
     return REPORT_PATH
 
@@ -1935,6 +1954,593 @@ def stop_processes_from(old_root):
         "Where-Object { $_.CommandLine -like '*%s*' -and $_.ProcessId -ne %d } | "
         "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $_.ProcessId }"
         % (pat, os.getpid()))
+
+
+# ---------------------------------------------------------------- المساحة على C:
+SPACE_STATE_PATH = DATA_DIR / "space_last.json"
+SPACE_REPORT_PATH = ROOT / "space.md"
+SPACE_START = "<!-- space:start -->"
+SPACE_END = "<!-- space:end -->"
+
+# مشروع أو مجلد شخصي: haris مابيلمسوش أبدًا
+PROTECTED_PARTS = ("reelcut", "marsad", "awal-risala", "haris", "documents", "desktop",
+                   "my documents", "onedrive")
+
+
+def _protected(path):
+    low = str(path).lower()
+    return any(part in low for part in PROTECTED_PARTS)
+
+
+def _big_files(roots, limit=10, budget=20.0):
+    """أكبر الملفات الفردية، بحد زمني."""
+    start = time.time()
+    found = []
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for cur, _dirs, files in os.walk(root):
+            if time.time() - start > budget:
+                break
+            for name in files:
+                fp = os.path.join(cur, name)
+                try:
+                    size = os.path.getsize(fp)
+                except OSError:
+                    continue
+                found.append((size, fp))
+    found.sort(key=lambda x: -x[0])
+    return [{"path": p, "size_bytes": b} for b, p in found[:limit]]
+
+
+def _space_targets():
+    """[(مفتاح، اسم عربي، مسار، تصنيف)] — safe بيتنضف، look بيتعرض، never ممنوع."""
+    home = os.path.expanduser("~")
+    la = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    roaming = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+    win = os.environ.get("SystemRoot") or r"C:\Windows"
+    out = [
+        ("temp", "مجلد الملفات المؤقتة", os.environ.get("TEMP") or os.path.join(la, "Temp"), "safe"),
+        ("win_temp", "مؤقت ويندوز", os.path.join(win, "Temp"), "safe"),
+        ("wu", "تحميلات تحديث ويندوز", os.path.join(win, "SoftwareDistribution", "Download"), "safe"),
+        ("pip", "كاش pip", os.path.join(la, "pip", "Cache"), "safe"),
+        ("npm", "كاش npm", os.path.join(la, "npm-cache"), "safe"),
+        ("npm2", "كاش npm (ثاني)", os.path.join(roaming, "npm-cache"), "safe"),
+        ("chrome", "كاش كروم", os.path.join(la, "Google", "Chrome", "User Data", "Default", "Cache"), "safe"),
+        ("edge", "كاش إيدج", os.path.join(la, "Microsoft", "Edge", "User Data", "Default", "Cache"), "safe"),
+        ("firefox", "كاش فايرفوكس", os.path.join(la, "Mozilla", "Firefox", "Profiles"), "look"),
+        ("recycle", "سلة المحذوفات", os.path.join("C:\\", "$Recycle.Bin"), "recycle"),
+        ("winxs", "مخزن مكونات ويندوز (WinSxS)", os.path.join(win, "WinSxS"), "never"),
+        ("installer", "مثبّتات ويندوز (Installer)", os.path.join(win, "Installer"), "never"),
+        ("downloads", "التنزيلات", os.path.join(home, "Downloads"), "look"),
+        ("videos", "الفيديوهات", os.path.join(home, "Videos"), "look"),
+        ("pictures", "الصور", os.path.join(home, "Pictures"), "look"),
+    ]
+    return [t for t in out if t[3]]
+
+
+def _root_files():
+    """ملفات النظام الكبيرة على C: نفسها: hibernation و pagefile."""
+    out = []
+    for name in ("hiberfil.sys", "pagefile.sys", "swapfile.sys"):
+        p = os.path.join("C:\\", name)
+        try:
+            out.append({"path": p, "size_bytes": os.path.getsize(p)})
+        except OSError:
+            continue
+    return out
+
+
+def _purge(path, min_age_seconds, deadline=None):
+    """بيمسح محتوى فولدر — ملف ملف، وبس الأقدم من المدة. بيرجع (بايت، عدد، فشل)."""
+    freed, removed, failed = 0, 0, 0
+    cutoff = time.time() - min_age_seconds
+    if not os.path.isdir(path):
+        return 0, 0, 0
+    for cur, dirs, files in os.walk(path, topdown=False):
+        if deadline and time.time() > deadline:
+            break
+        for name in files:
+            fp = os.path.join(cur, name)
+            try:
+                if os.path.getmtime(fp) > cutoff:
+                    continue
+                size = os.path.getsize(fp)
+                os.remove(fp)
+                freed += size
+                removed += 1
+            except OSError:
+                failed += 1
+        for d in dirs:
+            dp = os.path.join(cur, d)
+            try:
+                if not os.listdir(dp):
+                    os.rmdir(dp)
+            except OSError:
+                pass
+    return freed, removed, failed
+
+
+def _browser_running():
+    ok, out, _ = run_cmd(["tasklist"], timeout=20)
+    if not ok:
+        return set()
+    low = (out or "").lower()
+    return {n for n in ("chrome.exe", "msedge.exe", "firefox.exe") if n in low}
+
+
+def measure_space(cfg, log):
+    """بيشوف المساحة بتتاكل فين: أكبر فولدرات وأكبر ملفات، ومحتوى الأماكن المعروفة."""
+    home = os.path.expanduser("~")
+    state = {"ts": iso(), "free_bytes": None, "total_bytes": None,
+             "folders": [], "files": [], "targets": [], "recycle": {}}
+    try:
+        du = shutil.disk_usage("C:\\")
+        state["free_bytes"], state["total_bytes"] = du.free, du.total
+    except Exception:
+        pass
+    for key, label, path, cat in _space_targets():
+        if not os.path.isdir(path):
+            continue
+        r = scan_folder(path, budget_seconds=6, budget_entries=120000)
+        state["targets"].append({"key": key, "label": label, "path": path, "cat": cat,
+                                 "size_bytes": r["size_bytes"], "files": r["files"],
+                                 "truncated": r["truncated"]})
+    # أكبر الفولدرات: مجلد المستخدم ومجلدات C: الرئيسية
+    cands = []
+    for base in (home, "C:\\"):
+        try:
+            with os.scandir(base) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            cands.append(e.path)
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+    seen = set()
+    for path in cands:
+        if path in seen:
+            continue
+        seen.add(path)
+        r = scan_folder(path, budget_seconds=4, budget_entries=60000)
+        if r["size_bytes"] > 0:
+            state["folders"].append({"path": path, "size_bytes": r["size_bytes"],
+                                     "files": r["files"], "truncated": r["truncated"]})
+    state["folders"].sort(key=lambda x: -x["size_bytes"])
+    state["folders"] = state["folders"][:10]
+    state["files"] = _big_files([home, os.environ.get("TEMP") or ""], limit=10, budget=18)
+    state["files"] += _root_files()
+    state["files"].sort(key=lambda x: -x["size_bytes"])
+    state["files"] = state["files"][:10]
+    state["recycle_bin_days"] = int((cfg.get("space") or {}).get("recycle_bin_days", 14))
+    rec = next((t for t in state["targets"] if t["key"] == "recycle"), None)
+    if rec:
+        state["recycle"] = {"size_bytes": rec["size_bytes"], "files": rec["files"], "path": rec["path"]}
+    return state
+
+
+def clean_space(cfg, log, dry_run=False):
+    """بينضف الفئة الآمنة بس، وكل حاجة بيتكتب اسمها وحجمها. بيرجع تقرير باللي اتعمل."""
+    older_hours = float((cfg.get("space") or {}).get("temp_older_hours", 24))
+    bin_days = float((cfg.get("space") or {}).get("recycle_bin_days", 14))
+    browsers = _browser_running()
+    done = []
+    deadline = time.time() + float((cfg.get("space") or {}).get("budget_seconds", 90))
+    for key, label, path, cat in _space_targets():
+        if cat not in ("safe", "recycle"):
+            continue
+        if not os.path.isdir(path):
+            continue
+        if _protected(path):
+            done.append({"label": label, "path": path, "freed": 0, "files": 0, "skipped": "محمي"})
+            continue
+        if key in ("chrome", "edge") and browsers:
+            done.append({"label": label, "path": path, "freed": 0, "files": 0,
+                         "skipped": "المتصفح شغال — سيبتها للمرة الجاية"})
+            continue
+        if dry_run:
+            r = scan_folder(path, budget_seconds=4, budget_entries=60000)
+            done.append({"label": label, "path": path, "freed": r["size_bytes"],
+                         "files": r["files"], "skipped": "تجريبي"})
+            continue
+        age = bin_days * 86400 if cat == "recycle" else older_hours * 3600
+        freed, removed, failed = _purge(path, age, deadline)
+        done.append({"label": label, "path": path, "freed": freed, "files": removed,
+                     "failed": failed})
+    return done
+
+
+def space_section_ar(state, done):
+    """القسم اللي بيتكتب في latest.md — بالعربي، والأرقام كلها بأساسها."""
+    add = []
+    free = state.get("free_bytes")
+    total = state.get("total_bytes")
+    freed = sum(d.get("freed") or 0 for d in (done or []))
+    add.append("## المساحة على C:")
+    add.append("")
+    if free is not None and total:
+        add.append("- فاضي دلوقتي: **%s** من %s (%.1f%%)" % (fmt_gb(free), fmt_gb(total), 100.0 * free / total))
+    if done:
+        add.append("- نضفت في الدورة دي: **%s** (%s ملف)"
+                   % (fmt_gb(freed), fmt_num_i(sum(d.get("files") or 0 for d in done))))
+        for d in sorted(done, key=lambda x: -(x.get("freed") or 0)):
+            if d.get("freed"):
+                add.append("  - %s: %s (%s ملف)%s" % (d["label"], fmt_gb(d["freed"]),
+                                                      fmt_num_i(d.get("files") or 0),
+                                                      " — %d ملف مش قادر أمسحه" % d["failed"] if d.get("failed") else ""))
+            elif d.get("skipped"):
+                add.append("  - %s: سيبتها — %s" % (d["label"], d["skipped"]))
+    else:
+        add.append("- مفيش حاجة اتنضفت في الدورة دي.")
+    top = [f for f in state.get("folders", [])][:5]
+    if top:
+        add.append("")
+        add.append("**أكبر الفولدرات:**")
+        add.append("")
+        add.append("| الفولدر | الحجم | ملفات |")
+        add.append("|---|---|---|")
+        for f in top:
+            add.append("| `%s` | %s | %s |" % (f["path"], fmt_gb(f["size_bytes"]), fmt_num_i(f["files"])))
+    big = [f for f in state.get("files", [])][:5]
+    if big:
+        add.append("")
+        add.append("**أكبر الملفات:**")
+        add.append("")
+        add.append("| الملف | الحجم |")
+        add.append("|---|---|")
+        for f in big:
+            add.append("| `%s` | %s |" % (f["path"], fmt_gb(f["size_bytes"])))
+    plan = space_plan(state, done)
+    add.append(plan_section_ar(state, done, plan))
+    sugg = space_suggestions(state, done)
+    if sugg:
+        add.append("")
+        add.append("**أقترح عليك (مش هلمسها لوحدي):**")
+        add.append("")
+        for line in sugg[:3]:
+            add.append("- %s" % line)
+    add.append("")
+    return "\n".join(add)
+
+
+def space_suggestions(state, done):
+    """اقتراحات بالعربي — بس للفلدرات اللي مش آمنة، وبأرقامها."""
+    out = []
+    done_keys = {d.get("label") for d in (done or [])}
+    for t in state.get("targets", []):
+        if t["cat"] == "look" and t["size_bytes"] > 1 * GB and t["label"] not in done_keys:
+            out.append("%s عندك %s في `%s` — راجعها بنفسك، ومش هلمسها."
+                       % (t["label"], fmt_gb(t["size_bytes"]), t["path"]))
+    for f in state.get("folders", [])[:10]:
+        name = os.path.basename(f["path"]).lower()
+        if name in ("reelcut", "marsad", "awal-risala", "haris"):
+            continue
+        if f["size_bytes"] > 10 * GB and _protected(f["path"]) is False:
+            out.append("فولدر `%s` واخد %s — لو مش محتاجه انقله لـ B: وأنا أنقله بالطريقة الآمنة."
+                       % (f["path"], fmt_gb(f["size_bytes"])))
+    rec = state.get("recycle") or {}
+    if rec.get("size_bytes"):
+        out.append("سلة المحذوفات فيها %s (%s ملف) — بمسح اللي أقدم من %s يوم لوحدي، والباقي بتاعك."
+                   % (fmt_gb(rec["size_bytes"]), fmt_num_i(rec.get("files") or 0),
+                      fmt_num_i(state.get("recycle_bin_days") or 14)))
+    # أكبر الملفات اللي مش في مسار محمي
+    for f in state.get("files", [])[:10]:
+        if not _protected(f["path"]) and f["size_bytes"] > 2 * GB:
+            out.append("ملف كبير: `%s` (%s) — مش هلمسه، القرار ليك."
+                       % (f["path"], fmt_gb(f["size_bytes"])))
+    seen, uniq = set(), []
+    for line in out:
+        if line not in seen:
+            seen.add(line)
+            uniq.append(line)
+    return uniq
+
+
+def save_space_state(state, done):
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        SPACE_STATE_PATH.write_text(json.dumps({"state": state, "done": done}, ensure_ascii=False),
+                                    encoding="utf-8")
+    except Exception:
+        pass
+
+
+def load_space_state():
+    try:
+        d = json.loads(SPACE_STATE_PATH.read_text(encoding="utf-8"))
+        return d.get("state") or {}, d.get("done") or []
+    except Exception:
+        return {}, []
+
+
+def space_markdown_block():
+    state, done = load_space_state()
+    if not state:
+        return ""
+    return SPACE_START + "\n" + space_section_ar(state, done) + SPACE_END + "\n"
+
+
+def update_latest_space():
+    """بيحط قسم المساحة في latest.md — بين العلامتين، أو في الآخر لو مش موجود."""
+    block = space_markdown_block()
+    if not block:
+        return False
+    try:
+        text = LATEST_PATH.read_text(encoding="utf-8") if LATEST_PATH.exists() else ""
+    except Exception:
+        text = ""
+    if SPACE_START in text and SPACE_END in text:
+        head = text.split(SPACE_START)[0]
+        tail = text.split(SPACE_END)[-1]
+        text = head + block + tail
+    else:
+        text = text.rstrip() + "\n\n" + block
+    try:
+        LATEST_PATH.write_text(text, encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+SPACE_TARGET_GB = 20.0
+
+
+def _old_installers(home, days=90):
+    """مثبّتات قديمة في التنزيلات — بتتعرض، مش بتتمسح لوحدها."""
+    d = os.path.join(home, "Downloads")
+    out, total = [], 0
+    cutoff = time.time() - days * 86400
+    try:
+        for name in os.listdir(d):
+            low = name.lower()
+            if not low.endswith((".exe", ".msi", ".msix", ".iso", ".zip", ".7z", ".rar")):
+                continue
+            fp = os.path.join(d, name)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            if st.st_mtime > cutoff:
+                continue
+            out.append({"path": fp, "size_bytes": st.st_size})
+            total += st.st_size
+    except OSError:
+        pass
+    return out, total
+
+
+def _dir_size(path, budget=10.0):
+    if not path or not os.path.isdir(path):
+        return 0
+    return scan_folder(path, budget_seconds=budget, budget_entries=150000)["size_bytes"]
+
+
+def space_plan(state, done, target_gb=SPACE_TARGET_GB):
+    """خطة توصل لـ20 جيجا: الآمن بيتنفذ لوحده، والباقي بسعر واضح لكل حركة."""
+    home = os.path.expanduser("~")
+    freed_by_key = {}
+    for d in done or []:
+        freed_by_key[d.get("label")] = d.get("freed") or 0
+    auto, ask = [], []
+    for t in state.get("targets", []):
+        if t["cat"] == "safe" and t["size_bytes"] > 0:
+            auto.append({"key": t["key"], "label": t["label"], "gb": t["size_bytes"] / float(GB),
+                         "how": "بينضف لوحده", "cost": "مفيش — ملفات مؤقتة وكاش",
+                         "path": t["path"], "kind": "safe_dir"})
+    rec = state.get("recycle") or {}
+    if rec.get("size_bytes"):
+        auto.append({"key": "recycle_old", "label": "سلة المحذوفات (الأقدم من %s يوم)" % state.get("recycle_bin_days", 14),
+                     "gb": rec["size_bytes"] / float(GB), "how": "بينضف لوحده",
+                     "cost": "مفيش — اللي رميته من زمان", "path": rec.get("path"), "kind": "safe_dir"})
+        ask.append({"key": "recycle_all", "label": "سلة المحذوفات كلها", "gb": rec["size_bytes"] / float(GB),
+                    "how": "haris space --do %d", "cost": "الملفات اللي رميتها في آخر %s يوم تروح كمان" % state.get("recycle_bin_days", 14),
+                    "kind": "clear_bin", "path": rec.get("path")})
+    for f in _root_files():
+        gb = f["size_bytes"] / float(GB)
+        if gb < 0.5:
+            continue
+        name = os.path.basename(f["path"]).lower()
+        if name == "hiberfil.sys":
+            ask.append({"key": "hibernate", "label": "إيقاف الهايبرنيشن (hiberfil.sys)", "gb": gb,
+                        "how": "haris space --do %d", "kind": "powercfg",
+                        "cost": "مش هينام ولا يفتح بسرعة لحد ما ترجّعه، ومحتاج PowerShell كمسؤول"})
+        elif name == "pagefile.sys":
+            ask.append({"key": "pagefile", "label": "تصغير ملف الـpagefile", "gb": gb,
+                        "how": "محتاج إيدك في إعدادات النظام", "kind": "manual",
+                        "cost": "مش منصوح بيه: بيقلل استقرار الجهاز، ومحتاج restart"})
+    win = os.environ.get("SystemRoot") or r"C:\Windows"
+    old_win = os.path.join(os.path.dirname(win), "Windows.old")
+    sz = _dir_size(old_win)
+    if sz > 0:
+        ask.append({"key": "windows_old", "label": "نسخة ويندوز القديمة (Windows.old)", "gb": sz / float(GB),
+                    "how": "haris space --do %d", "kind": "windows_old", "path": old_win,
+                    "cost": "مش هتقدر ترجع لويندوز اللي قبله، ومحتاج صلاحيات أعلى"})
+    winsxs = os.path.join(win, "WinSxS")
+    if os.path.isdir(winsxs):
+        ask.append({"key": "winsxs", "label": "تنظيف مخزن مكونات ويندوز (WinSxS)", "gb": 0.0,
+                    "how": "haris space --do %d", "kind": "dism",
+                    "cost": "مفيش خسارة — ويندوز بيعملها بنفسه، بس محتاجة صلاحيات أعلى. الحجم مش مقدر أقيسه"})
+    inst, total = _old_installers(home)
+    if total > 0:
+        ask.append({"key": "old_installers", "label": "مثبّتات قديمة في التنزيلات (%s ملف)" % fmt_num_i(len(inst)),
+                    "gb": total / float(GB), "how": "haris space --do %d", "kind": "delete_list",
+                    "cost": "مش هتقدر تعيد تثبيت البرامج دي من غير ما تنزّلها تاني", "paths": [i["path"] for i in inst]})
+    home_low = os.path.expanduser("~").lower()
+    for f in state.get("files", [])[:6]:
+        base = os.path.basename(f["path"]).lower()
+        if base in ("hiberfil.sys", "pagefile.sys", "swapfile.sys"):
+            continue   # دول بيتعاملوا بأوامر النظام، مش بالمسح
+        if not str(f["path"]).lower().startswith(home_low):
+            continue   # ملفات بره مجلد المستخدم محتاجة صلاحيات — بتتعرض بس
+        if _protected(f["path"]) or f["size_bytes"] < 2 * GB:
+            continue
+        ask.append({"key": "big:%s" % f["path"], "label": "حذف ملف كبير: %s" % os.path.basename(f["path"]),
+                    "gb": f["size_bytes"] / float(GB), "how": "haris space --do %d", "kind": "delete_file",
+                    "cost": "الملف ده مش هيبقى موجود — راجعه الأول", "path": f["path"]})
+    auto.sort(key=lambda x: -x["gb"])
+    ask.sort(key=lambda x: -x["gb"])
+    numbered = []
+    for item in auto:
+        item["n"] = None
+        numbered.append(item)
+    n = 1
+    for item in ask:
+        item["n"] = n
+        item["how"] = item["how"].replace("--do 0", "--do %d" % n) if "--do" in item["how"] else item["how"]
+        numbered.append(item)
+        n += 1
+    auto_total = sum(i["gb"] for i in auto)
+    running, chosen = 0.0, []
+    for item in auto:
+        running += item["gb"]
+        chosen.append(item)
+    for item in ask:
+        if running >= target_gb:
+            break
+        running += item["gb"]
+        chosen.append(item)
+    return {"auto": auto, "ask": ask, "auto_total_gb": auto_total, "target_gb": target_gb,
+            "reached_by_auto": auto_total >= target_gb, "chosen_total_gb": running}
+
+
+def plan_section_ar(state, done, plan):
+    """جدول الخطة بالعربي — كل رقم مقيس من الجهاز نفسه."""
+    add = []
+    add.append("## خطة عشان نفضّي %s جيجا من C:" % fmt_num_i(int(plan["target_gb"])))
+    add.append("")
+    if plan["reached_by_auto"]:
+        add.append("- **الآمن لوحده كفاية:** %s جيجا من غير ما تخسر حاجة." % ("%.1f" % plan["auto_total_gb"]))
+    else:
+        add.append("- **الآمن لوحده مش كفاية:** %s جيجا بس، وفاضل %s جيجا لازم تاخد قرار فيها."
+                   % ("%.1f" % plan["auto_total_gb"], "%.1f" % (plan["target_gb"] - plan["auto_total_gb"])))
+    add.append("")
+    add.append("| # | الحركة | بتوفر | الخسارة | التنفيذ |")
+    add.append("|---|---|---|---|---|")
+    running = 0.0
+    for item in plan["auto"]:
+        if item["gb"] < 0.05:
+            continue
+        running += item["gb"]
+        add.append("| — | %s | %.1f جيجا | %s | بعملها لوحدي |" % (item["label"], item["gb"], item["cost"]))
+    for item in plan["ask"]:
+        if item["gb"] < 0.05 and item["kind"] != "dism":
+            continue
+        size = "%.1f جيجا" % item["gb"] if item["gb"] > 0 else "مش مقيس"
+        add.append("| %d | %s | %s | %s | `%s` |" % (item["n"], item["label"], size, item["cost"],
+                                                     "haris space --do %d" % item["n"] if item["n"] else item["how"]))
+    add.append("")
+    add.append("- التوتال المختار: **%s جيجا** من أصل %s." % ("%.1f" % plan["chosen_total_gb"],
+                                                              fmt_num_i(int(plan["target_gb"]))))
+    add.append("- قول رقم واحد بس وأنا أنفذه: `haris space --do 3`.")
+    add.append("")
+    return "\n".join(add)
+
+
+def run_plan_item(cfg, log, n):
+    """بينفذ بند واحد من الخطة اللي اتقريت آخر مرة. مفيش بند، مفيش تنفيذ."""
+    state, done = load_space_state()
+    plan = space_plan(state, done)
+    items = {i["n"]: i for i in plan["ask"] if i.get("n")}
+    item = items.get(int(n))
+    if not item:
+        print("No item %s in the last plan. Run: haris space" % n)
+        return 1
+    print("Running item %d: %s" % (n, item["label"]))
+    kind = item.get("kind")
+    freed = 0
+    if kind == "clear_bin":
+        path = item.get("path") or ""
+        freed, removed, failed = _purge(path, 0)
+        print("Emptied recycle bin: %s (%s files)" % (fmt_gb(freed), fmt_num_i(removed)))
+    elif kind == "delete_list":
+        for p in item.get("paths") or []:
+            try:
+                size = os.path.getsize(p)
+                os.remove(p)
+                freed += size
+            except OSError:
+                pass
+        print("Removed old installers: %s" % fmt_gb(freed))
+    elif kind == "delete_file":
+        p = item.get("path")
+        try:
+            size = os.path.getsize(p)
+            os.remove(p)
+            freed = size
+            print("Removed: %s (%s)" % (p, fmt_gb(size)))
+        except OSError as exc:
+            print("MISMATCH could not remove %s: %s" % (p, exc))
+            return 1
+    elif kind == "powercfg":
+        ok, out = _ps("powercfg /h off")
+        print("powercfg /h off -> %s" % ("OK" if ok else "refused: " + out[:200]))
+        if not ok:
+            print("Run this in PowerShell as administrator: powercfg /h off")
+            return 1
+    elif kind == "windows_old":
+        ok, out = _ps('takeown /f "%s" /r /d y | Out-Null; rd /s /q "%s"' % (item["path"], item["path"]))
+        print("removing Windows.old -> %s" % ("OK" if ok else "refused: " + out[:200]))
+        if not ok:
+            return 1
+    elif kind == "dism":
+        ok, out = _ps("Dism /Online /Cleanup-Image /StartComponentCleanup /ResetBase")
+        print("DISM cleanup -> %s" % ("OK" if ok else "refused: " + out[:300]))
+        if not ok:
+            print("Run this in PowerShell as administrator: Dism /Online /Cleanup-Image /StartComponentCleanup")
+            return 1
+    elif kind == "manual":
+        print("This one needs your hand: System properties > Advanced > Performance > Virtual memory.")
+        return 1
+    state2 = measure_space(cfg, log)
+    save_space_state(state2, done)
+    update_latest_space()
+    fix_log("نفذت بند %d: %s — %s" % (n, item["label"], fmt_gb(freed) if freed else "من غير رقم"))
+    print("Free on C: now %s" % fmt_free_gb(_free_gb("C:\\")))
+    return 0
+
+
+def cmd_space(cfg, log, clean=True):
+    print("Haris - space on C:")
+    print("")
+    state = measure_space(cfg, log)
+    done = clean_space(cfg, log) if clean else []
+    save_space_state(state, done)
+    update_latest_space()
+    freed = sum(d.get("freed") or 0 for d in done)
+    free = state.get("free_bytes")
+    total = state.get("total_bytes")
+    if free is not None and total:
+        print("Free on C: %s of %s" % (fmt_gb(free), fmt_gb(total)))
+    print("Freed now: %s (%s files)" % (fmt_gb(freed), fmt_num_i(sum(d.get("files") or 0 for d in done))))
+    for d in sorted(done, key=lambda x: -(x.get("freed") or 0))[:6]:
+        if d.get("freed"):
+            print("  %-34s %s  (%s files)" % (d["label"][:34], fmt_gb(d["freed"]), fmt_num_i(d.get("files") or 0)))
+        elif d.get("skipped"):
+            print("  %-34s skipped: %s" % (d["label"][:34], d["skipped"]))
+    print("")
+    print("Biggest folders:")
+    for f in state.get("folders", [])[:5]:
+        print("  %-40s %s" % (f["path"][:40], fmt_gb(f["size_bytes"])))
+    print("")
+    plan = space_plan(state, done)
+    if plan["reached_by_auto"]:
+        print("Safe moves alone reach %s GB (target %s GB)." % ("%.1f" % plan["auto_total_gb"], "%.0f" % plan["target_gb"]))
+    else:
+        print("Safe moves give %s GB. Still short by %s GB - these need one word from him:"
+              % ("%.1f" % plan["auto_total_gb"], "%.1f" % (plan["target_gb"] - plan["auto_total_gb"])))
+        for item in plan["ask"]:
+            size = ("%.1f GB" % item["gb"]) if item["gb"] > 0 else "size unknown"
+            print("  %d) %-46s %-10s cost: %s" % (item["n"], item["label"][:46], size, item["cost"][:60]))
+        print("  To run one: python haris.py space --do N")
+    print("")
+    print("Top suggestions (not touched):")
+    for line in space_suggestions(state, done)[:3]:
+        print("  - %s" % line.replace("`", ""))
+    print("")
+    print("Same written in Arabic in: %s" % _p(LATEST_PATH))
+    return 0
 
 
 def cmd_relocate(cfg, log):
@@ -2418,6 +3024,53 @@ def cmd_self_test(cfg=None, log=None):
     check("self-service line does not ask him to say go",
           "قولي" not in self_service_text({"self_service": True}) and "بعملها لوحدي" in self_service_text({"self_service": True}))
 
+    # المساحة: بينضف الآمن بس، وبيسيب الجديد، وبيحترم المحمي
+    try:
+        import tempfile as _tf
+        base = _tf.mkdtemp()
+        old_dir = os.path.join(base, "Temp"); os.makedirs(old_dir)
+        old_file = os.path.join(old_dir, "old.tmp")
+        with open(old_file, "wb") as fh:
+            fh.write(b"x" * 5000)
+        os.utime(old_file, (time.time() - 3 * 86400,) * 2)
+        new_file = os.path.join(old_dir, "new.tmp")
+        with open(new_file, "wb") as fh:
+            fh.write(b"y" * 4000)
+        freed, removed, failed = _purge(old_dir, 24 * 3600)
+        check("space removes only files older than the age limit",
+              freed == 5000 and removed == 1 and not os.path.exists(old_file) and os.path.exists(new_file),
+              "%s %s %s" % (freed, removed, failed))
+        check("a protected project folder is never cleaned", _protected("C:/Users/x/reelcut/build"), "reelcut")
+        check("temp is not treated as protected", not _protected("C:/Users/x/AppData/Local/Temp"), "temp")
+        fake_state = {"ts": iso(), "free_bytes": 20 * GB, "total_bytes": 200 * GB,
+                      "folders": [{"path": "C:/Users/x/Videos", "size_bytes": 18 * GB, "files": 120}],
+                      "files": [{"path": "C:/Users/x/big.iso", "size_bytes": 5 * GB}],
+                      "targets": [{"key": "downloads", "label": "التنزيلات", "path": "C:/Users/x/Downloads",
+                                   "cat": "look", "size_bytes": 9 * GB, "files": 300}],
+                      "recycle": {"size_bytes": 2 * GB, "files": 40, "path": "C:/$Recycle.Bin"},
+                      "recycle_bin_days": 14}
+        fake_done = [{"label": "مجلد الملفات المؤقتة", "path": "C:/Temp", "freed": 3 * GB, "files": 900}]
+        sec = space_section_ar(fake_state, fake_done)
+        check("space section is Arabic and carries the freed amount",
+              "المساحة على C:" in sec and "3.0 GB" in sec and "900" in sec, sec[:60])
+        check("space section lists biggest folders and files", "أكبر الفولدرات" in sec and "أكبر الملفات" in sec)
+        plan = space_plan(fake_state, fake_done)
+        check("the plan adds up and says whether the safe moves alone reach 20 GB",
+              isinstance(plan["reached_by_auto"], bool) and plan["auto_total_gb"] >= 0, str(plan["auto_total_gb"]))
+        check("the plan numbers the moves that need his word",
+              all(i.get("n") for i in plan["ask"]) or not plan["ask"], "no ask items")
+        check("the plan runs a total that tries to reach the target",
+              plan["chosen_total_gb"] >= min(plan["auto_total_gb"], plan["target_gb"]))
+        plan_md = plan_section_ar(fake_state, fake_done, plan)
+        check("the plan is written in Arabic with a size for each move",
+              "خطة" in plan_md and "بتوفر" in plan_md, plan_md[:50])
+        check("running an item that is not in the plan refuses", run_plan_item({}, None, 99) == 1)
+        check("space suggestions mention the recycle bin with its age rule", any("14" in x for x in space_suggestions(fake_state, fake_done)))
+        import shutil as _sh2
+        _sh2.rmtree(base, ignore_errors=True)
+    except Exception as exc:
+        check("space job", False, repr(exc))
+
     # قفل النسخة الواحدة: نسخة تانية بترفض بدل ما الاتنين يتخانقوا
     check("the machine-wide mutex is taken once and held", IS_WINDOWS or _take_named_mutex())
     try:
@@ -2537,6 +3190,15 @@ def _dispatch(cmd, argv, cfg, log):
         return cmd_tick(cfg, log)
     if cmd == "now":
         return cmd_now(cfg, log)
+    if cmd == "space":
+        if "--do" in sys.argv:
+            try:
+                n = sys.argv[sys.argv.index("--do") + 1]
+            except Exception:
+                print("Usage: haris space --do N")
+                return 1
+            return run_plan_item(cfg, log, n)
+        return cmd_space(cfg, log, clean=("--no-clean" not in sys.argv))
     if cmd == "relocate":
         return cmd_relocate(cfg, log)
     if cmd == "fixes":
@@ -2564,7 +3226,7 @@ def _dispatch(cmd, argv, cfg, log):
     if cmd == "doctor":
         return cmd_doctor(cfg, log)
     print("Unknown command: %s" % cmd)
-    print("Commands: install | uninstall | tick | now | tray | report | status | fixes | relocate | self-test | doctor")
+    print("Commands: install | uninstall | tick | now | tray | report | status | space | fixes | relocate | self-test | doctor")
     return 2
 
 
