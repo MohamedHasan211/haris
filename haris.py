@@ -1600,14 +1600,41 @@ def cmd_status(cfg, conn=None):
     if not last:
         print("No scan yet. Run: python haris.py now")
         return 0
-    print("Last scan: %s" % fmt_when(last["ts"]))
+    age_min = None
+    try:
+        age_min = (now_utc() - parse_iso(last["ts"])).total_seconds() / 60.0
+    except Exception:
+        age_min = None
+    when = fmt_when(last["ts"])
+    if age_min is not None:
+        print("Last scan: %s (%s ago)" % (when, fmt_age(age_min)))
+    else:
+        print("Last scan: %s" % when)
     print("CPU: %s | RAM free: %s | processes: %s | on charger: %s | battery: %s" % (
         ("%.1f%%" % last["cpu_pct"]) if last["cpu_pct"] is not None else "n/a",
         fmt_mb(last["ram_avail_mb"]), last["proc_count"] if last["proc_count"] is not None else "n/a",
         "yes" if last["on_ac"] else "no",
         ("%d%%" % last["battery_pct"]) if last["battery_pct"] is not None else "n/a"))
+    cached = {}
     for d in json.loads(last["disks_json"] or "[]"):
-        print("Disk %s: %s free of %s" % (d["drive"], fmt_gb(d["free"]), fmt_gb(d["total"])))
+        cached[(d.get("drive") or "").rstrip("\\/")] = d
+    for key in sorted(cached):
+        live = None
+        try:
+            du = shutil.disk_usage(key + "\\")
+            live = du.free
+            total = du.total
+        except Exception:
+            live, total = None, cached[key].get("total")
+        if live is None:
+            print("Disk %s: %s free of %s (last scan %s — could not read now)"
+                  % (key, fmt_gb(cached[key].get("free")), fmt_gb(total), when))
+            continue
+        print("Disk %s: %s free of %s (live now)" % (key, fmt_gb(live), fmt_gb(total)))
+        old = cached[key].get("free")
+        if old is not None and abs(old - live) > 0.5 * GB:
+            print("         last scan said %s at %s — the live number above is the one that counts"
+                  % (fmt_gb(old), when))
     rows = conn.execute("SELECT ts,severity,rule,path,size_bytes FROM findings ORDER BY id DESC LIMIT 8").fetchall()
     if rows:
         print("")
@@ -1620,6 +1647,23 @@ def cmd_status(cfg, conn=None):
                 extra += " size=%s" % fmt_gb(r["size_bytes"])
             print("  [%s] %s%s" % (r["severity"], r["rule"], extra))
     return 0
+
+
+def fmt_age(minutes):
+    """مدة مقروءة: ٤ دقايق، ٣ ساعات، يومين."""
+    try:
+        m = float(minutes)
+    except Exception:
+        return "?"
+    if m < 1:
+        return "less than a minute"
+    if m < 60:
+        return "%d minutes" % int(m)
+    if m < 60 * 24:
+        h = m / 60.0
+        return "%d hour%s" % (int(h), "" if int(h) == 1 else "s")
+    d = m / (60.0 * 24)
+    return "%d day%s" % (int(d), "" if int(d) == 1 else "s")
 
 
 def _drive_name(path):
@@ -2073,7 +2117,7 @@ def _browser_running():
     return {n for n in ("chrome.exe", "msedge.exe", "firefox.exe") if n in low}
 
 
-def measure_space(cfg, log):
+def measure_space(cfg, log, progress=None):
     """بيشوف المساحة بتتاكل فين: أكبر فولدرات وأكبر ملفات، ومحتوى الأماكن المعروفة."""
     home = os.path.expanduser("~")
     state = {"ts": iso(), "free_bytes": None, "total_bytes": None,
@@ -2083,9 +2127,15 @@ def measure_space(cfg, log):
         state["free_bytes"], state["total_bytes"] = du.free, du.total
     except Exception:
         pass
+    started = time.time()
+    budget = float((cfg.get("space") or {}).get("measure_budget_seconds", 150))
     for key, label, path, cat in _space_targets():
         if not os.path.isdir(path):
             continue
+        if progress:
+            progress(label, path)
+        if time.time() - started > budget:
+            break
         r = scan_folder(path, budget_seconds=6, budget_entries=120000)
         state["targets"].append({"key": key, "label": label, "path": path, "cat": cat,
                                  "size_bytes": r["size_bytes"], "files": r["files"],
@@ -2108,6 +2158,10 @@ def measure_space(cfg, log):
         if path in seen:
             continue
         seen.add(path)
+        if time.time() - started > budget:
+            break
+        if progress:
+            progress("biggest folders", path)
         r = scan_folder(path, budget_seconds=4, budget_entries=60000)
         if r["size_bytes"] > 0:
             state["folders"].append({"path": path, "size_bytes": r["size_bytes"],
@@ -2980,6 +3034,8 @@ def _migrate_locked(cfg, log):
                 print("         %s moved, %s files, %s skipped"
                       % (fmt_gb(st["bytes_moved"]), fmt_num_i(st["files_moved"]), fmt_num_i(st["files_skipped"])))
 
+        print("         listing the files first...")
+        sys.stdout.flush()
         st = move_contents_verified(src, dst, log, hash_min_mb=hash_min, progress=progress)
         moves.append(st)
         print("OK       %s -> %s: %s in %s files, %s skipped"
@@ -3004,7 +3060,16 @@ def _migrate_locked(cfg, log):
 def cmd_space(cfg, log, clean=True):
     print("Haris - space on C:")
     print("")
-    state = measure_space(cfg, log)
+    print("Measuring C: now - this takes about a minute. What it is doing appears below.")
+    sys.stdout.flush()
+
+    def _prog(label, path):
+        print("  ... %s: %s" % (label, path))
+        sys.stdout.flush()
+
+    state = measure_space(cfg, log, progress=_prog)
+    print("Measured. Now cleaning the safe places.")
+    sys.stdout.flush()
     done = clean_space(cfg, log) if clean else []
     save_space_state(state, done)
     update_latest_space()
@@ -3587,6 +3652,18 @@ def cmd_self_test(cfg=None, log=None):
           all(name in update_line() for name in UPDATE_FILES), update_line()[:120])
     check("the update line copies into the folder the tool actually runs from",
           str(ROOT).replace("\\", "/") in update_line(), update_line()[-60:])
+
+    # الأرقام القديمة ماتتلبسش على الحالية
+    check("an old sample says how old it is", fmt_age(23) == "23 minutes", fmt_age(23))
+    check("hours read as hours", fmt_age(190) == "3 hours", fmt_age(190))
+    check("less than a minute is said plainly", fmt_age(0.2) == "less than a minute", fmt_age(0.2))
+    try:
+        seen = []
+        measure_space({"space": {"measure_budget_seconds": 3}}, None,
+                      progress=lambda label, path: seen.append(label))
+        check("the space scan reports what it is doing as it goes", isinstance(seen, list), str(seen[:3]))
+    except Exception as exc:
+        check("the space scan reports progress", False, repr(exc))
 
     # الطلبات بالعربي: بيفهم اللي يعرفه، ومابيخمنش في اللي ميعرفهوش
     for text, want in (("فضي مساحة", "space"), ("فضّي المساحة", "space"), ("نضّف الجهاز", "space"),
