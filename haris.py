@@ -3826,7 +3826,7 @@ class HarisApp:
                                ("active", UI["accent_hi"])],
                    foreground=[("disabled", UI["dim"]), ("active", UI["on_accent"])])
             st.configure("H.Vertical.TScrollbar", background=UI["panel_hi"], troughcolor=UI["bg"],
-                         bordercolor=UI["bg"], arrowcolor=UI["dim"], relief="flat")
+                         bordercolor=UI["bg"], arrowcolor=UI["dim"])
         except Exception:
             pass
 
@@ -3885,7 +3885,7 @@ class HarisApp:
         body.grid_columnconfigure(0, weight=1)
         self.text = tk.Text(body, wrap="word", font=(f, 10), bg=UI["panel"], fg=UI["text"],
                             insertbackground=UI["text"], relief="flat", bd=0, padx=14, pady=12,
-                            spacing1=3, spacing3=7, justify="right", highlightthickness=0,
+                            spacing1=3, spacing3=7, highlightthickness=0,
                             selectbackground=UI["accent"])
         self.text.grid(row=0, column=0, sticky="nsew")
         sb = ttk.Scrollbar(body, orient="vertical", command=self.text.yview,
@@ -3893,6 +3893,10 @@ class HarisApp:
         sb.grid(row=0, column=1, sticky="ns")
         try:
             self.text.configure(yscrollcommand=sb.set)
+        except Exception:
+            pass
+        try:
+            self.text.tag_configure("rtl", justify="right")
         except Exception:
             pass
 
@@ -3964,7 +3968,7 @@ class HarisApp:
     # ---------- أدوات صغيرة
     def write(self, msg):
         try:
-            self.text.insert("end", "\n" + (msg or "").rstrip() + "\n")
+            self.text.insert("end", "\n" + (msg or "").rstrip() + "\n", "rtl")
             self.text.see("end")
         except Exception:
             pass
@@ -4911,8 +4915,13 @@ def cmd_self_test(cfg=None, log=None):
             config = configure
             def bind(self, *a, **k):
                 return None
-            def insert(self, _idx, s):
+            def insert(self, _idx, s, *a):
                 self.text += s
+            def tag_configure(self, name=None, **k):
+                if not isinstance(self.__dict__.get("tags"), dict):
+                    self.tags = {}
+                if name:
+                    self.tags[name] = k
             def get(self):
                 return self.value
             def delete(self, *a):
@@ -4969,9 +4978,10 @@ def cmd_self_test(cfg=None, log=None):
               len(app.cards) == len(HARIS_ACTIONS), "%d/%d" % (len(app.cards), len(HARIS_ACTIONS)))
         check("the execute button is the only accent block",
               app.go.opts.get("style") == "Accent.TButton")
-        check("the output area is right-aligned with room to breathe",
-              app.text.opts.get("justify") == "right" and app.text.opts.get("spacing3"),
-              str(app.text.opts.get("justify")))
+        check("the output area right-aligns through a tag, not a Text widget option",
+              "justify" not in app.text.opts
+              and (getattr(app.text, "tags", {}) or {}).get("rtl", {}).get("justify") == "right",
+              str(getattr(app.text, "tags", {})))
         check("the window uses an Arabic-capable font",
               app.family in ("Segoe UI", "Tahoma", "Arial", "DejaVu Sans"), app.family)
         check("the update button is wired to the real updater", callable(app.do_update))
@@ -5064,6 +5074,48 @@ def cmd_self_test(cfg=None, log=None):
     check("a saved size is kept but never bigger than the screen",
           start_geometry(1366, 768, "1400x1200+40+40").startswith("900x678"),
           start_geometry(1366, 768, "1400x1200+40+40"))
+    # كل خيار بنمرره لأي ويدجت لازم يكون خيار حقيقي فيه — ده اللي كان بيوقع النافذة على ويندوز
+    _tk_opts = {
+        "Tk": set(),
+        "Frame": {"bg", "highlightthickness", "highlightbackground", "highlightcolor", "bd",
+                  "cursor", "padx", "pady", "relief", "width", "height"},
+        "Label": {"text", "bg", "fg", "anchor", "justify", "font", "wraplength", "cursor",
+                  "padx", "pady", "width", "image"},
+        "Canvas": {"width", "height", "bg", "highlightthickness", "bd", "cursor", "relief"},
+        "Menu": {"tearoff", "bg", "fg", "font", "bd", "activebackground", "activeforeground"},
+        "Entry": {"font", "justify", "bg", "fg", "insertbackground", "relief", "bd",
+                  "highlightthickness", "highlightbackground", "highlightcolor", "width",
+                  "state", "cursor", "textvariable"},
+        "Text": {"wrap", "font", "bg", "fg", "insertbackground", "relief", "bd", "padx", "pady",
+                 "spacing1", "spacing2", "spacing3", "highlightthickness", "selectbackground",
+                 "state", "width", "height", "cursor", "yscrollcommand", "tabs"},
+    }
+    _ttk_opts = {
+        "Button": {"text", "command", "style", "takefocus", "state", "width"},
+        "Scrollbar": {"orient", "command", "style", "takefocus"},
+        "Style": set(),
+    }
+    try:
+        import ast as _ast
+        _tree = _ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        _bad = []
+        for _node in _ast.walk(_tree):
+            if not isinstance(_node, _ast.Call):
+                continue
+            _fn = _node.func
+            if not (isinstance(_fn, _ast.Attribute) and isinstance(_fn.value, _ast.Name)):
+                continue
+            _mod, _name = _fn.value.id, _fn.attr
+            _table = _tk_opts if _mod == "tk" else (_ttk_opts if _mod == "ttk" else None)
+            if _table is None or _name not in _table:
+                continue
+            for _kw in _node.keywords:
+                if _kw.arg and _kw.arg not in _table[_name]:
+                    _bad.append("%s.%s(%s=)" % (_mod, _name, _kw.arg))
+        check("every option we pass to a widget is a real option for that widget",
+              not _bad, str(_bad[:6]))
+    except Exception as exc:
+        check("every option we pass to a widget is a real option for that widget", False, repr(exc))
     check("the palette is dark with one accent, not stock grey",
           int(UI["bg"][1:3], 16) < 40 and int(UI["text"][1:3], 16) > 200 and UI["accent"] != UI["bg"],
           UI["bg"])
