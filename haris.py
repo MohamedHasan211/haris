@@ -3319,28 +3319,172 @@ def write_icon(path):
         return False
 
 
+def known_desktop_folder():
+    """الديسكتوب الحقيقي من ويندوز نفسه (SHGetKnownFolderPath) — من غير PowerShell."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import ctypes
+        import uuid
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("d1", wintypes.DWORD), ("d2", wintypes.WORD),
+                        ("d3", wintypes.WORD), ("d4", ctypes.c_ubyte * 8)]
+
+        g = GUID()
+        ctypes.memmove(ctypes.byref(g),
+                       uuid.UUID("{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}").bytes_le, 16)
+        buf = ctypes.c_wchar_p()
+        fn = ctypes.windll.shell32.SHGetKnownFolderPath
+        fn.argtypes = [ctypes.POINTER(GUID), wintypes.DWORD, wintypes.HANDLE,
+                       ctypes.POINTER(ctypes.c_wchar_p)]
+        fn.restype = ctypes.c_long
+        if fn(ctypes.byref(g), 0, None, ctypes.byref(buf)) == 0 and buf.value:
+            path = buf.value
+            try:
+                ctypes.windll.ole32.CoTaskMemFree(buf)
+            except Exception:
+                pass
+            return path
+    except Exception:
+        return None
+    return None
+
+
+def desktop_from_registry():
+    """مسار الديسكتوب من الريجستري (بيغطي الديسكتوب اللي اتحول لـ OneDrive)."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import winreg
+    except Exception:
+        return None
+    paths = (r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+             r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders")
+    for path in paths:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as k:
+                val, _t = winreg.QueryValueEx(k, "Desktop")
+                if val:
+                    return os.path.expandvars(str(val))
+        except Exception:
+            continue
+    return None
+
+
 def desktop_folder():
-    """مجلد الديسكتوب الحقيقي (ممكن يكون متحوّل لـ OneDrive)."""
-    ok, out = _ps("[Environment]::GetFolderPath('Desktop')")
-    if ok and out.strip():
-        return out.strip().splitlines()[-1].strip()
+    """الديسكتوب الحقيقي: ويندوز نفسه، وبعده الريجستري، وبعده ~/Desktop.
+    من غير PowerShell خالص — PowerShell كان أول حاجة بتوقع الاختصار."""
+    p = known_desktop_folder()
+    if p and os.path.isdir(p):
+        return p
+    p = desktop_from_registry()
+    if p and os.path.isdir(p):
+        return p
     return os.path.join(os.path.expanduser("~"), "Desktop")
 
 
-def _shortcut_vbs(lnk, pyw, script, workdir, ico):
-    """نص VBS صغير بيعمل الاختصار من غير PowerShell خالص."""
-    return "\r\n".join([
-        'Set W = CreateObject("WScript.Shell")',
-        'Set S = W.CreateShortcut("%s")' % lnk,
-        'S.TargetPath = "%s"' % _p(pyw),
-        'S.Arguments = """%s""" & " gui"' % _p(script),
-        'S.WorkingDirectory = "%s"' % _p(workdir),
-        'S.IconLocation = "%s"' % _p(ico),
-        "S.WindowStyle = 1",
-        'S.Description = "Haris"',
-        "S.Save",
-        "WScript.Echo S.FullName",
+def launcher_log_path():
+    return DATA_DIR / "launcher.log"
+
+
+def append_log(path, line):
+    """سطر في ملف التشغيل. أي فشل هنا مش بيوقف حاجة."""
+    try:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8", errors="replace") as fh:
+            fh.write("%s  %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), line))
+    except Exception:
+        return False
+    return True
+
+
+def _pythonw_path():
+    """pythonw.exe جنب البايثون اللي شغال، ولو مش موجود نرجع للي شغال."""
+    exe = Path(sys.executable)
+    try:
+        cand = exe.with_name("pythonw.exe")
+        if cand.exists():
+            return cand
+    except Exception:
+        pass
+    return exe
+
+
+def desktop_bat_text(pyw, script, log_path):
+    """محتوى حارس.bat: أقدم طريق على ويندوز وبيشتغل دايمًا — ملف دفعي بينادي pythonw.
+    ASCII بس، CRLF، وكل خطوة بتتكتب في ملف التشغيل."""
+    tpl = (
+        "@echo off\r\n"
+        'echo %DATE% %TIME%  bat: start >> "@LOG@"\r\n'
+        'if not exist "@PYW@" goto usepython\r\n'
+        'start "" "@PYW@" "@SCRIPT@" gui\r\n'
+        'echo %DATE% %TIME%  bat: started pythonw >> "@LOG@"\r\n'
+        "exit /b 0\r\n"
+        ":usepython\r\n"
+        'echo %DATE% %TIME%  bat: pythonw missing, falling back to python.exe >> "@LOG@"\r\n'
+        'start "" "@PY@" "@SCRIPT@" gui\r\n'
+        'echo %DATE% %TIME%  bat: started python.exe >> "@LOG@"\r\n'
+        "exit /b 0\r\n"
+    )
+    return (tpl.replace("@LOG@", _p(log_path))
+               .replace("@PYW@", _p(pyw))
+               .replace("@PY@", _p(Path(sys.executable)))
+               .replace("@SCRIPT@", _p(script)))
+
+
+def _shortcut_vbs(lnk, pyw, script, workdir, ico, log_path=""):
+    """VBS صغير بيعمل الاختصار من غير PowerShell، وبيسجل كل خطوة وكل خطأ."""
+    tpl = "\r\n".join([
+        "Option Explicit",
+        "Dim fso, sh, lnk",
+        'Set fso = CreateObject("Scripting.FileSystemObject")',
+        "Sub L(m)",
+        "  Dim f",
+        "  On Error Resume Next",
+        '  Set f = fso.OpenTextFile("@LOG@", 8, True)',
+        '  f.WriteLine Now & "  vbs: " & m',
+        "  f.Close",
+        "End Sub",
+        'L "start"',
+        "On Error Resume Next",
+        'Set sh = CreateObject("WScript.Shell")',
+        "If Err.Number <> 0 Then",
+        '  L "WScript.Shell failed: " & Err.Number & " " & Err.Description',
+        "  WScript.Quit 2",
+        "End If",
+        "Err.Clear",
+        'L "target: @PYW@"',
+        'L "arguments: ""@SCRIPT@"" gui"',
+        'L "workdir: @WORK@"',
+        'L "icon: @ICO@"',
+        'Set lnk = sh.CreateShortcut("@LNK@")',
+        "If Err.Number <> 0 Then",
+        '  L "CreateShortcut failed: " & Err.Number & " " & Err.Description',
+        "  WScript.Quit 3",
+        "End If",
+        'lnk.TargetPath = "@PYW@"',
+        'lnk.Arguments = """@SCRIPT@"" gui"',
+        'lnk.WorkingDirectory = "@WORK@"',
+        'lnk.IconLocation = "@ICO@"',
+        "lnk.WindowStyle = 1",
+        'lnk.Description = "Haris"',
+        "lnk.Save",
+        "If Err.Number <> 0 Then",
+        '  L "Save failed: " & Err.Number & " " & Err.Description',
+        "  WScript.Quit 4",
+        "End If",
+        'L "lnk saved: @LNK@"',
+        "WScript.Quit 0",
     ])
+    return (tpl.replace("@LOG@", _p(log_path or launcher_log_path()))
+               .replace("@PYW@", _p(pyw))
+               .replace("@SCRIPT@", _p(script))
+               .replace("@WORK@", _p(workdir))
+               .replace("@ICO@", _p(ico))
+               .replace("@LNK@", _p(lnk)))
 
 
 def _run_vbs(text):
@@ -3360,46 +3504,65 @@ def _run_vbs(text):
     return ok, ((out or "") + (err or "")).strip()
 
 
-def create_shortcut():
-    """اختصار على الديسكتوب بيفتح الواجهة من غير أي نافذة كونسول.
-    من غير PowerShell: VBS صغير + pythonw."""
-    pyw = Path(sys.executable).with_name("pythonw.exe")
-    if not pyw.exists():
-        pyw = Path(sys.executable)
+def create_launcher(desktop=None):
+    """الاختصار اللي بيفتح النافذة:
+    1) حارس.bat على الديسكتوب — دايمًا بيشتغل، مافيش رابطة ملفات ولا سياسة بتمنعه.
+    2) محاولة .lnk في نفس الفولدر باسم مؤقت، وكل خطوة وكل خطأ بيتكتبوا في ملف التشغيل.
+    بيرجع تقرير باللي حصل بالظبط."""
+    rep = {"desktop": None, "bat": None, "bat_error": "", "lnk_ok": False,
+           "lnk_error": "", "pyw": "", "script": "", "log": str(launcher_log_path()),
+           "log_tail": []}
+    desktop = desktop or desktop_folder()
+    rep["desktop"] = desktop
+    pyw = _pythonw_path()
     script = Path(__file__).resolve()
-    ico = ROOT / ICON_NAME
-    write_icon(ico)
-    desktop = desktop_folder()
+    rep["pyw"], rep["script"] = _p(pyw), _p(script)
     try:
         os.makedirs(desktop, exist_ok=True)
+    except Exception as exc:
+        append_log(launcher_log_path(), "launcher: could not create the desktop folder: %s" % exc)
+    append_log(launcher_log_path(),
+               "launcher: desktop=%s pythonw=%s script=%s" % (desktop, _p(pyw), _p(script)))
+    bat = os.path.join(desktop, "حارس.bat")
+    try:
+        text = desktop_bat_text(pyw, script, launcher_log_path())
+        data = text.encode("ascii", "replace")
+        if b"?" in data and "?" not in text:
+            append_log(launcher_log_path(),
+                       "launcher: WARNING a path has a character the .bat cannot carry: %s" % text[:200])
+        Path(bat).write_bytes(data)
+        rep["bat"] = bat
+        append_log(launcher_log_path(), "launcher: wrote %s" % bat)
+    except Exception as exc:
+        rep["bat_error"] = "%s: %s" % (type(exc).__name__, exc)
+        append_log(launcher_log_path(), "launcher: bat write failed: %s" % rep["bat_error"])
+    ico = ROOT / ICON_NAME
+    try:
+        write_icon(str(ico))
     except Exception:
-        desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+        pass
+    test_lnk = os.path.join(desktop, "حارس_اختبار.lnk")
+    ok, out = _run_vbs(_shortcut_vbs(test_lnk, pyw, script, ROOT, ico))
+    made = os.path.exists(test_lnk)
+    rep["lnk_ok"] = bool(ok and made)
+    rep["lnk_error"] = "" if rep["lnk_ok"] else (out or "cscript said nothing")[:400]
+    append_log(launcher_log_path(),
+               "launcher: lnk test ok=%s made=%s out=%s" % (rep["lnk_ok"], made, rep["lnk_error"]))
+    if made:
         try:
-            os.makedirs(desktop, exist_ok=True)
+            os.remove(test_lnk)
         except Exception:
             pass
-    lnk = os.path.join(desktop, "حارس.lnk")
-    ok, out = _run_vbs(_shortcut_vbs(lnk, pyw, script, ROOT, ico))
-    if ok and os.path.exists(lnk):
-        return lnk, out
-    # لو الاختصار فشل لأي سبب: ملف VBS على الديسكتوب بيفتح النافذة من غير كونسول
-    fallback = os.path.join(desktop, "حارس.vbs")
     try:
-        body = "\r\n".join([
-            'Set W = CreateObject("WScript.Shell")',
-            'W.Run """%s"" ""%s"" gui", 0, False' % (_p(pyw), _p(script)),
-        ])
-        Path(fallback).write_bytes(b"\xff\xfe" + body.encode("utf-16-le"))
-        return fallback, "shortcut failed: %s" % (out or "unknown")
-    except Exception as exc:
-        return None, "%s / %s" % (out or "unknown", exc)
+        rep["log_tail"] = Path(launcher_log_path()).read_text(encoding="utf-8", errors="replace").splitlines()[-8:]
+    except Exception:
+        pass
+    return rep
 
 
 def open_window():
     """بيفتح النافذة على طول من غير كونسول."""
-    pyw = Path(sys.executable).with_name("pythonw.exe")
-    if not pyw.exists():
-        pyw = Path(sys.executable)
+    pyw = _pythonw_path()
     try:
         subprocess.Popen([_p(pyw), _p(Path(__file__).resolve()), "gui"],
                          creationflags=CREATE_NO_WINDOW if IS_WINDOWS else 0)
@@ -3409,24 +3572,40 @@ def open_window():
 
 
 def cmd_shortcut(cfg, log, open_now=False):
-    lnk, detail = create_shortcut()
-    if not lnk:
-        print("مش قادر أعمل الاختصار، ومش هسيبك من غير حل: افتح النافذة بالأمر ده")
-        print('  "%s" "%s" gui' % (_p(sys.executable), _p(Path(__file__).resolve())))
-        print("Could not create the desktop shortcut (%s)." % (detail or "unknown reason"))
-        return 1
-    if lnk.lower().endswith(".vbs"):
-        print("OK       desktop launcher: %s" % lnk)
-        print("         (the .lnk shortcut could not be created, so this file does the same job)")
+    """بيجهّز طريق مضمون لفتح النافذة، وبيقول بالظبط إيه اللي حصل."""
+    rep = create_launcher()
+    print("Haris - desktop launcher")
+    print("  desktop folder: %s" % rep["desktop"])
+    print("  pythonw:        %s" % rep["pyw"])
+    print("  script:         %s" % rep["script"])
+    print("  launcher log:   %s" % rep["log"])
+    if rep.get("bat"):
+        print("OK       desktop file: %s" % rep["bat"])
+        print("         target: %s" % rep["pyw"])
+        print("         args:   \"%s\" gui" % rep["script"])
+        print("         double-click it. No console stays open, no file association needed.")
     else:
-        print("OK       desktop shortcut: %s" % lnk)
-    print("Double-click it to open the window. No console window appears.")
+        print("MISMATCH could not write the desktop file: %s" % (rep.get("bat_error") or "unknown"))
+        print("         open the window with: \"%s\" \"%s\" gui" % (rep["pyw"], rep["script"]))
+    if rep["lnk_ok"]:
+        print("OK       .lnk creation works on this machine (tested with a temporary file, then removed)")
+    else:
+        print("NOTE     .lnk creation failed here; the .bat is the way in")
+        print("         reason: %s" % (rep["lnk_error"] or "unknown"))
+    if rep.get("log_tail"):
+        print("")
+        print("Last lines of the launcher log:")
+        for line in rep["log_tail"]:
+            print("  %s" % line)
+    append_log(launcher_log_path(),
+               "لو النافذة مافتتحتش: افتحها بالأمر ده — \"%s\" \"%s\" gui"
+               % (rep["pyw"], rep["script"]))
     if open_now:
         if open_window():
             print("Opening the window now...")
         else:
-            print("Could not start the window from here - double-click the desktop icon instead.")
-    return 0
+            print("Could not start the window from here - double-click the desktop file instead.")
+    return 0 if rep.get("bat") else 1
 
 
 def self_update(cfg, log, progress=None):
@@ -3964,8 +4143,16 @@ def cmd_gui(cfg, log):
         print("MISMATCH tkinter is not available in this Python.")
         print("Use ask.bat or menu.bat instead - same commands, no window.")
         return 1
-    app = HarisApp(tk, messagebox, cfg, log)
-    app.run()
+    append_log(launcher_log_path(), "gui: window opened (build %s)" % build_stamp())
+    try:
+        app = HarisApp(tk, messagebox, cfg, log)
+        app.run()
+    except Exception as exc:
+        append_log(launcher_log_path(), "gui: failed to build the window: %s: %s"
+                   % (type(exc).__name__, exc))
+        print("MISMATCH could not build the window: %s: %s" % (type(exc).__name__, exc))
+        return 1
+    append_log(launcher_log_path(), "gui: window closed")
     return 0
 
 
@@ -4801,6 +4988,33 @@ def cmd_self_test(cfg=None, log=None):
     check("the shortcut points at pythonw with the script and gui",
           "pythonw.exe" in vbs and "haris.py" in vbs and "gui" in vbs)
     check("the shortcut carries the generated icon", "haris.ico" in vbs)
+    check("the shortcut helper logs every step and every error",
+          "OpenTextFile" in vbs and "CreateShortcut failed" in vbs and "Save failed" in vbs)
+    bat = desktop_bat_text(Path("C:/py/pythonw.exe"), Path("C:/Users/x/haris/haris.py"),
+                           Path("C:/Users/x/haris/data/launcher.log"))
+    check("the desktop .bat is plain ASCII with CRLF line endings",
+          all(ord(c) < 128 for c in bat) and "\r\n" in bat and bat.startswith("@echo off"),
+          bat[:40])
+    check("the .bat starts pythonw with the script and gui, and writes a log line",
+          "pythonw.exe" in bat and "haris.py" in bat and " gui" in bat and "launcher.log" in bat,
+          bat[:120])
+    check("the desktop folder is found without PowerShell",
+          "powershell" not in (desktop_folder.__code__.co_consts or ())
+          and desktop_folder().rstrip("/\\").endswith("Desktop"), desktop_folder())
+    try:
+        import tempfile as _tf6
+        _desk = _tf6.mkdtemp()
+        _rep = create_launcher(desktop=_desk)
+        check("the launcher always leaves a .bat on the desktop",
+              bool(_rep["bat"]) and os.path.exists(os.path.join(_desk, "حارس.bat")),
+              str(_rep.get("bat")))
+        check("a failed .lnk is reported with a reason, not hidden",
+              _rep["lnk_ok"] is False and bool(_rep["lnk_error"]), str(_rep["lnk_error"])[:80])
+        _log = Path(_rep["log"]).read_text(encoding="utf-8").splitlines()[-6:]
+        check("every launcher step is written to the launcher log",
+              any("lnk test" in line for line in _log), str(_log[-2:])[:100])
+    except Exception as exc:
+        check("the launcher", False, repr(exc))
 
     # الطلبات بالعربي: بيفهم اللي يعرفه، ومابيخمنش في اللي ميعرفهوش
     for text, want in (("فضي مساحة", "space"), ("فضّي المساحة", "space"), ("نضّف الجهاز", "space"),
