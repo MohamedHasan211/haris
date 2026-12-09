@@ -756,19 +756,25 @@ def load_history(conn, hours=26):
 
 
 def update_startup(conn, items):
+    """بيحدّث لستة برامج التشغيل. أول فحص بيسجل الأساس، ومش بيعلّم حاجة كجديدة."""
     seen_at = iso()
+    baseline = kv_get(conn, "startup_baseline_at")
     out = []
     for it in items:
         kind = it.get("source") or it.get("kind") or ""
         key = (kind + "|" + (it.get("name") or "")).lower()[:300]
         row = conn.execute("SELECT first_seen FROM startup_items WHERE key=?", (key,)).fetchone()
-        is_new = row is None
+        is_new = row is None and baseline is not None
         conn.execute(
             "INSERT INTO startup_items(key,kind,name,command,first_seen,last_seen) VALUES(?,?,?,?,?,?) "
             "ON CONFLICT(key) DO UPDATE SET last_seen=excluded.last_seen, command=excluded.command",
             (key, kind[:60], (it.get("name") or "")[:200], (it.get("command") or "")[:400],
              seen_at, seen_at))
         out.append(dict(it, key=key, is_new=is_new))
+    if baseline is None:
+        kv_set(conn, "startup_baseline_at", seen_at)
+        # أول فحص: أي تنبيه قديم عن برامج "جديدة" كان أثر أول مرة، بيتشال
+        conn.execute("DELETE FROM findings WHERE rule='startup_new'")
     conn.commit()
     return out
 
@@ -941,7 +947,10 @@ def write_report(conn, cfg, sample, findings, cleaned, folder):
     add("## برامج بتقوم مع ويندوز")
     add("")
     total = conn.execute("SELECT COUNT(*) n FROM startup_items").fetchone()["n"]
+    baseline = kv_get(conn, "startup_baseline_at")
     add("- إجمالي: **%d** برنامج." % total)
+    if baseline:
+        add("- الأساس: %s. اللي بيتعلم كجديد هو اللي بيظهر بعد الوقت ده بس." % fmt_when(baseline))
     newest = conn.execute(
         "SELECT name, kind, first_seen FROM startup_items ORDER BY first_seen DESC LIMIT 6").fetchall()
     if newest:
@@ -1458,6 +1467,25 @@ def cmd_self_test(cfg=None, log=None):
               and ('"%s"' % str(win_script)) in txt and txt.rstrip().endswith("tray"), repr(txt))
     except Exception as exc:
         check("tray launcher is plain text with quoted paths and the tray command", False, repr(exc))
+    try:
+        test_conn = sqlite3.connect(":memory:")
+        test_conn.row_factory = sqlite3.Row
+        test_conn.executescript(SCHEMA)
+        test_conn.execute("INSERT INTO findings(ts,rule,severity,title_ar,detail_ar,acted) "
+                          "VALUES(?,?,?,?,?,0)", (iso(), "startup_new", "medium", "x", "y"))
+        test_conn.commit()
+        first = update_startup(test_conn, [{"name": "OneDrive", "source": "HKCU Run", "command": "a"}])
+        stale = test_conn.execute("SELECT COUNT(*) n FROM findings WHERE rule='startup_new'").fetchone()["n"]
+        check("first scan clears any stale startup_new finding from its own database", stale == 0, str(stale))
+        second = update_startup(test_conn, [{"name": "OneDrive", "source": "HKCU Run", "command": "a"},
+                                           {"name": "AnyDesk", "source": "HKCU Run", "command": "b"}])
+        check("first scan records a startup baseline without flagging anything",
+              all(not i["is_new"] for i in first), repr(first))
+        check("only startup items after the baseline are flagged new",
+              [i["name"] for i in second if i["is_new"]] == ["AnyDesk"], repr(second))
+        test_conn.close()
+    except Exception as exc:
+        check("first scan records a startup baseline without flagging anything", False, repr(exc))
     try:
         import tempfile
         with tempfile.TemporaryDirectory() as td:
