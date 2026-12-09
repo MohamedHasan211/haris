@@ -2496,16 +2496,10 @@ def plan_section_ar(state, done, plan):
     return "\n".join(add)
 
 
-def run_plan_item(cfg, log, n):
-    """بينفذ بند واحد من الخطة اللي اتقريت آخر مرة. مفيش بند، مفيش تنفيذ."""
-    state, done = load_space_state()
-    plan = space_plan(state, done)
-    items = {i["n"]: i for i in plan["ask"] if i.get("n")}
-    item = items.get(int(n))
-    if not item:
-        print("No item %s in the last plan. Run: haris space" % n)
-        return 1
-    print("Running item %d: %s" % (n, item["label"]))
+def _run_one_item(cfg, log, item, label):
+    """بينفذ بند واحد. بيرجع (الكود، الفاضي بالبايت)."""
+    print("Running: %s" % label)
+    sys.stdout.flush()
     kind = item.get("kind")
     freed = 0
     if kind == "clear_bin":
@@ -2532,30 +2526,78 @@ def run_plan_item(cfg, log, n):
             print("MISMATCH could not remove %s: %s" % (p, exc))
             return 1
     elif kind == "powercfg":
+        print("Turning hibernation off (this deletes hiberfil.sys)...")
+        sys.stdout.flush()
         ok, out = _ps("powercfg /h off")
-        print("powercfg /h off -> %s" % ("OK" if ok else "refused: " + out[:200]))
+        print("powercfg /h off -> %s" % ("OK" if ok else "REFUSED: " + out[:200]))
         if not ok:
-            print("Run this in PowerShell as administrator: powercfg /h off")
-            return 1
+            print("This step needs an elevated console. Right-click Start > Terminal (Admin), then run the same line.")
+            return 1, 0
+        freed = 0
+        try:
+            freed = int((item.get("gb") or 0) * GB)
+        except Exception:
+            freed = 0
     elif kind == "windows_old":
+        print("Removing Windows.old - this can take several minutes on a big folder, leave the window alone...")
+        sys.stdout.flush()
         ok, out = _ps('takeown /f "%s" /r /d y | Out-Null; rd /s /q "%s"' % (item["path"], item["path"]))
-        print("removing Windows.old -> %s" % ("OK" if ok else "refused: " + out[:200]))
+        print("removing Windows.old -> %s" % ("OK" if ok else "REFUSED: " + out[:200]))
         if not ok:
-            return 1
+            print("This step needs an elevated console. Right-click Start > Terminal (Admin), then run the same line.")
+            return 1, 0
+        freed = int((item.get("gb") or 0) * GB)
     elif kind == "dism":
         ok, out = _ps("Dism /Online /Cleanup-Image /StartComponentCleanup /ResetBase")
-        print("DISM cleanup -> %s" % ("OK" if ok else "refused: " + out[:300]))
+        print("DISM cleanup -> %s" % ("OK" if ok else "REFUSED: " + out[:300]))
         if not ok:
-            print("Run this in PowerShell as administrator: Dism /Online /Cleanup-Image /StartComponentCleanup")
-            return 1
+            print("This step needs an elevated console: Dism /Online /Cleanup-Image /StartComponentCleanup")
+            return 1, 0
     elif kind == "manual":
         print("This one needs your hand: System properties > Advanced > Performance > Virtual memory.")
-        return 1
+        return 1, 0
+    print("Free on C: now %s (live)" % fmt_free_gb(_free_gb("C:\\")))
+    sys.stdout.flush()
+    return 0, freed
+
+
+def run_plan_item(cfg, log, n=None, keys=None):
+    """بينفذ بند أو أكتر من الخطة اللي اتقريت آخر مرة.
+    الأرقام بتتغيّر بعد أول تنفيذ، فالأمان إنك تنادي بالمفتاح (--do-key)."""
+    state, done = load_space_state()
+    plan = space_plan(state, done)
+    by_n = {i["n"]: i for i in plan["ask"] if i.get("n")}
+    by_key = {i["key"]: i for i in plan["ask"]}
+    chosen = []
+    if keys:
+        for k in keys:
+            k = k.strip()
+            item = by_key.get(k)
+            if not item:
+                print("No item with key %s in the last plan. Run: haris space" % k)
+                print("Keys available: %s" % ", ".join(sorted(by_key)))
+                return 1
+            chosen.append((k, item))
+    else:
+        item = by_n.get(int(n))
+        if not item:
+            print("No item %s in the last plan. Run: haris space" % n)
+            return 1
+        chosen.append((str(n), item))
+    total_freed = 0
+    for label, item in chosen:
+        code, freed = _run_one_item(cfg, log, item, label if keys else "item %s" % label)
+        total_freed += freed or 0
+        if code != 0:
+            return code
+    print("")
+    print("Updating the report (re-measuring, about a minute)...")
+    sys.stdout.flush()
     state2 = measure_space(cfg, log)
     save_space_state(state2, done)
     update_latest_space()
-    fix_log("نفذت بند %d: %s — %s" % (n, item["label"], fmt_gb(freed) if freed else "من غير رقم"))
-    print("Free on C: now %s" % fmt_free_gb(_free_gb("C:\\")))
+    fix_log("نفذت: %s — %s" % (", ".join(l for l, _i in chosen), fmt_gb(total_freed)))
+    print("Done. Free on C: %s (live)" % fmt_free_gb(_free_gb("C:\\")))
     return 0
 
 
@@ -3653,6 +3695,9 @@ def cmd_self_test(cfg=None, log=None):
     check("the update line copies into the folder the tool actually runs from",
           str(ROOT).replace("\\", "/") in update_line(), update_line()[-60:])
 
+    check("running a key that is not in the plan refuses",
+          run_plan_item({}, None, keys=["nope_not_here"]) == 1)
+
     # الأرقام القديمة ماتتلبسش على الحالية
     check("an old sample says how old it is", fmt_age(23) == "23 minutes", fmt_age(23))
     check("hours read as hours", fmt_age(190) == "3 hours", fmt_age(190))
@@ -3857,6 +3902,13 @@ def _dispatch(cmd, argv, cfg, log):
     if cmd == "migrate":
         return cmd_migrate(cfg, log)
     if cmd == "space":
+        if "--do-key" in sys.argv:
+            try:
+                keys = sys.argv[sys.argv.index("--do-key") + 1].split(",")
+            except Exception:
+                print("Usage: haris space --do-key hibernate,windows_old")
+                return 1
+            return run_plan_item(cfg, log, keys=keys)
         if "--do" in sys.argv:
             try:
                 n = sys.argv[sys.argv.index("--do") + 1]
