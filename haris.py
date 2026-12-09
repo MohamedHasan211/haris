@@ -189,6 +189,7 @@ CREATE TABLE IF NOT EXISTS findings (
     severity TEXT,
     title_ar TEXT,
     detail_ar TEXT,
+    short_ar TEXT,
     path TEXT,
     size_bytes INTEGER,
     acted INTEGER DEFAULT 0,
@@ -231,6 +232,10 @@ def connect():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    try:                       # قاعدة قديمة من غير العمود ده
+        conn.execute("ALTER TABLE findings ADD COLUMN short_ar TEXT")
+    except Exception:
+        pass
     conn.commit()
     return conn
 
@@ -579,9 +584,9 @@ def temp_cleanup(conn, cfg, log, dry_run):
 # ---------------------------------------------------------------- rules
 # منطق الحكم مفصول عن الويندوز عشان يتفحص على أي جهاز.
 
-def _finding(rule, severity, title, detail, path=None, size=None):
+def _finding(rule, severity, title, detail, path=None, size=None, short=None):
     return {"rule": rule, "severity": severity, "title_ar": title, "detail_ar": detail,
-            "path": path, "size_bytes": size}
+            "short_ar": short or title, "path": path, "size_bytes": size}
 
 
 def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
@@ -594,10 +599,12 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
         if free < th["disk_free_critical_gb"] * GB:
             out.append(_finding("disk_free", "high", "مساحة القرص خلصت تقريبًا",
                                 "على %s فاضي %s بس من %s." % (d["drive"], fmt_gb(free), fmt_gb(d.get("total"))),
-                                path=d["drive"]))
+                                path=d["drive"],
+                                short="قرص %s فاضي %s" % (_drive_name(d["drive"]), fmt_gb(free))))
         elif free < th["disk_free_warn_gb"] * GB:
             out.append(_finding("disk_free", "medium", "المساحة بتقل",
-                                "على %s فاضي %s." % (d["drive"], fmt_gb(free)), path=d["drive"]))
+                                "على %s فاضي %s." % (d["drive"], fmt_gb(free)), path=d["drive"],
+                                short="قرص %s فاضي %s" % (_drive_name(d["drive"]), fmt_gb(free))))
 
     prev = history[-1] if history else None
     if prev:
@@ -613,7 +620,8 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
                 out.append(_finding("disk_drop", "medium", "مساحة نزلت فجأة",
                                     "القرص %s نزل %s من آخر فحص (%s)." % (
                                         d["drive"], fmt_gb(drop), fmt_when(prev.get("ts"))),
-                                    path=d["drive"], size=int(drop)))
+                                    path=d["drive"], size=int(drop),
+                                    short="مساحة %s نزلت %s" % (_drive_name(d["drive"]), fmt_gb(drop))))
 
     day_ago = None
     for h in reversed(history):
@@ -628,16 +636,19 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
                     if drop > th["disk_drop_warn_24h_gb"] * GB:
                         out.append(_finding("disk_drop_24h", "medium", "مساحة نزلت في يوم",
                                             "القرص %s نزل %s في آخر 24 ساعة." % (d["drive"], fmt_gb(drop)),
-                                            path=d["drive"], size=int(drop)))
+                                            path=d["drive"], size=int(drop),
+                                            short="مساحة %s نزلت %s في يوم" % (_drive_name(d["drive"]), fmt_gb(drop))))
 
     avail = sample.get("ram_avail_mb")
     if avail is not None:
         if avail < th["ram_avail_critical_mb"]:
             out.append(_finding("ram_low", "high", "الذاكرة بتخلص",
-                                "الفاضي من الرام %s من %s." % (fmt_mb(avail), fmt_mb(sample.get("ram_total_mb")))))
+                                "الفاضي من الرام %s من %s." % (fmt_mb(avail), fmt_mb(sample.get("ram_total_mb"))),
+                                short="الرام الفاضي %s" % fmt_mb(avail)))
         elif avail < th["ram_avail_warn_mb"]:
             out.append(_finding("ram_low", "medium", "الذاكرة واطية",
-                                "الفاضي من الرام %s." % fmt_mb(avail)))
+                                "الفاضي من الرام %s." % fmt_mb(avail),
+                                short="الرام الفاضي %s" % fmt_mb(avail)))
 
     cpu = sample.get("cpu_pct")
     if cpu is not None and cpu >= th["cpu_high_pct"]:
@@ -646,7 +657,8 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
         if len(recent) >= int(th["cpu_high_samples"]) and all(c >= th["cpu_high_pct"] for c in recent):
             out.append(_finding("cpu_sustained", "medium", "المعالج مشغول على طول",
                                 "المعالج فوق %d%% في %d فحوصات ورا بعض (آخرها %.1f%%). المروحة هتعلّى والجهاز هيبطّأ." % (
-                                    th["cpu_high_pct"], len(recent), cpu)))
+                                    th["cpu_high_pct"], len(recent), cpu),
+                                short="المعالج فوق %d%% على طول" % th["cpu_high_pct"]))
 
     t = sample.get("temp_c")
     if t is not None and t >= float(th.get("temp_high_c", 80.0)):
@@ -666,7 +678,8 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
             hours += 0.25
         if hours >= th["battery_on_ac_hours"]:
             out.append(_finding("battery_ac_long", "low", "الشاحن فيه بقاله كتير",
-                                "اللابتوب على الكهرباء بقاله حوالي %.0f ساعة من غير ما تحتاجها. افصل الشاحن شوية." % hours))
+                                "اللابتوب على الكهرباء بقاله حوالي %.0f ساعة من غير ما تحتاجها. افصل الشاحن شوية." % hours,
+                                short="الشاحن فيه بقاله %.0f ساعة" % hours))
     if sample.get("battery_pct") is not None and sample.get("on_ac") is False and sample["battery_pct"] < 20:
         out.append(_finding("battery_low", "medium", "البطارية بتخلص",
                             "البطارية %d%% ومش على الكهرباء." % sample["battery_pct"]))
@@ -676,7 +689,8 @@ def evaluate(sample, history, cfg, folders=None, startup=None, temp_info=None):
         if new_items:
             names = "، ".join(s["name"] for s in new_items[:5])
             out.append(_finding("startup_new", "medium", "برامج جديدة بتقوم مع ويندوز",
-                                "%d برنامج جديد ظهر في التشغيل التلقائي: %s" % (len(new_items), names)))
+                                "%d برنامج جديد ظهر في التشغيل التلقائي: %s" % (len(new_items), names),
+                                short=startup_short(names, len(new_items), sample.get("ts"))))
 
     if temp_info and temp_info.get("size_bytes", 0) > 2 * GB:
         out.append(_finding("temp_big", "low", "مجلد الملفات المؤقتة كبر",
@@ -704,9 +718,10 @@ def store_findings(conn, findings, log):
         if dup:
             continue
         cur = conn.execute(
-            "INSERT INTO findings(ts,rule,severity,title_ar,detail_ar,path,size_bytes,acted,action_note) "
-            "VALUES(?,?,?,?,?,?,?,0,NULL)",
-            (iso(), f["rule"], f["severity"], f["title_ar"], f["detail_ar"], f.get("path"), f.get("size_bytes")))
+            "INSERT INTO findings(ts,rule,severity,title_ar,detail_ar,short_ar,path,size_bytes,"
+            "acted,action_note) VALUES(?,?,?,?,?,?,?,?,0,NULL)",
+            (iso(), f["rule"], f["severity"], f["title_ar"], f["detail_ar"],
+             f.get("short_ar"), f.get("path"), f.get("size_bytes")))
         fresh.append(dict(f, id=cur.lastrowid))
     conn.commit()
     return fresh
@@ -990,10 +1005,12 @@ def write_report(conn, cfg, sample, findings, cleaned, folder):
 def write_status(conn, sample):
     row = conn.execute("SELECT COUNT(*) n FROM findings WHERE ts>=?",
                        (iso(now_utc() - timedelta(hours=24)),)).fetchone()
-    line = "شغال — آخر فحص %s — معالج %s — رام فاضي %s — %s ملاحظة في 24 ساعة" % (
+    _sev, _reason = reason_line(conn)
+    line = "شغال — آخر فحص %s — معالج %s — رام فاضي %s — %s ملاحظة في 24 ساعة%s" % (
         fmt_when(sample.get("ts")),
         ("%.0f%%" % sample["cpu_pct"]) if sample.get("cpu_pct") is not None else "—",
-        fmt_mb(sample.get("ram_avail_mb")), row["n"])
+        fmt_mb(sample.get("ram_avail_mb")), row["n"],
+        (" — " + _reason) if _reason else "")
     STATUS_PATH.write_text(line + "\n", encoding="utf-8")
     return line
 
@@ -1067,16 +1084,80 @@ def cmd_status(cfg, conn=None):
     return 0
 
 
+def _drive_name(path):
+    """«C:\\» → «C:»."""
+    p = (path or "").rstrip("\\/")
+    return p or "?"
+
+
+def boot_time():
+    """وقت آخر تشغيل للويندوز، أو None لو مش معروف."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import ctypes
+        ms = ctypes.windll.kernel32.GetTickCount64()
+        return now_utc() - timedelta(milliseconds=int(ms))
+    except Exception:
+        return None
+
+
+def minutes_since_boot(when_iso=None):
+    b = boot_time()
+    if not b:
+        return None
+    ref = parse_iso(when_iso) or now_utc()
+    return (ref - b).total_seconds() / 60.0
+
+
+def startup_short(names, count, when_iso=None):
+    """سطر قصير عن برامج التشغيل — ولو ظهرت بعد آخر restart بنقول كده بالكلام."""
+    head = names.split("، ")[0][:28]
+    mins = minutes_since_boot(when_iso)
+    if mins is not None and 0 <= mins <= 20:
+        if count == 1:
+            return "ظهر مع التشغيل بعد آخر restart: %s" % head
+        return "%d ظهروا مع التشغيل بعد آخر restart: %s" % (count, head)
+    if count == 1:
+        return "برنامج جديد مع ويندوز: %s" % head
+    return "%d برامج جديدة مع ويندوز: %s" % (count, head)
+
+
+_SEV_RANK = {"high": 3, "medium": 2, "low": 1}
+
+
+def worst_finding(conn, hours=24):
+    """أخطر ملاحظة في آخر ٢٤ ساعة — واحد بس، مش عدد."""
+    row = conn.execute(
+        "SELECT ts,severity,rule,title_ar,detail_ar,short_ar,path FROM findings WHERE ts>=? "
+        "ORDER BY CASE severity WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, "
+        "ts DESC LIMIT 1",
+        (iso(now_utc() - timedelta(hours=hours)),)).fetchone()
+    return dict(row) if row else None
+
+
+def reason_line(conn, hours=24):
+    """(الخطورة، سطر عربي قصير) — أو (None, None) لو مفيش حاجة."""
+    f = worst_finding(conn, hours)
+    if not f:
+        return None, None
+    text = (f.get("short_ar") or f.get("title_ar") or "").strip()
+    return (f.get("severity") or "low"), text
+
+
 def tray_mood(conn):
     row = conn.execute(
         "SELECT severity, COUNT(*) n FROM findings WHERE ts>=? GROUP BY severity",
         (iso(now_utc() - timedelta(hours=24)),)).fetchall()
     counts = {r["severity"]: r["n"] for r in row}
-    if counts.get("high"):
-        return "alert", "#c62828"
-    if counts.get("medium"):
-        return "warn", "#ef6c00"
-    return "ok", "#2e7d32"
+    sev, reason = reason_line(conn)
+    if counts.get("high") or sev == "high":
+        return "alert", "#c62828", reason or "فيه حاجة محتاجة شوفتك"
+    if counts.get("medium") or sev == "medium":
+        return "warn", "#ef6c00", reason or "فيه حاجة محتاجة شوفتك"
+    if sev == "low":
+        return "ok", "#2e7d32", reason or ""
+    return "ok", "#2e7d32", "مفيش حاجة محتاجة شوفتك"
 
 
 def cmd_tray(cfg, log):
@@ -1102,14 +1183,15 @@ def cmd_tray(cfg, log):
     root.overrideredirect(True)
     root.attributes("-topmost", True)
     root.configure(bg="#f5f5f5")
-    w, h = 132, 96
+    w, h = 168, 132
     sw = root.winfo_screenwidth()
     sh = root.winfo_screenheight()
     root.geometry("%dx%d+%d+%d" % (w, h, sw - w - 24, sh - h - 64))
 
     canvas = tk.Canvas(root, width=w, height=h, bg="#f5f5f5", highlightthickness=0)
     canvas.pack()
-    state = {"x": 0, "y": 0, "mood": "ok", "color": "#2e7d32", "blink": False}
+    state = {"x": 0, "y": 0, "mood": "ok", "color": "#2e7d32", "blink": False,
+             "reason": "", "label": ""}
 
     def draw():
         canvas.delete("all")
@@ -1128,17 +1210,20 @@ def cmd_tray(cfg, log):
         else:
             canvas.create_arc(28, 44, 52, 60, start=20, extent=140, style="arc", outline="#37474f", width=2)
         canvas.create_oval(72, 12, 84, 24, fill=color, outline="")
-        canvas.create_text(10, 76, anchor="w", text=state["label"][:22], fill="#37474f",
-                           font=("Segoe UI", 8))
+        canvas.create_text(10, 74, anchor="nw", width=w - 20, justify="right",
+                           text=state["reason"][:90], fill="#263238", font=("Segoe UI", 8, "bold"))
+        canvas.create_text(10, h - 16, anchor="w", text=state["label"][:26], fill="#78909c",
+                           font=("Segoe UI", 7))
 
     def refresh():
         try:
-            mood, color = tray_mood(conn)
+            mood, color, reason = tray_mood(conn)
             last = conn.execute("SELECT ts FROM samples ORDER BY ts DESC LIMIT 1").fetchone()
             label = "آخر فحص %s" % (fmt_when(last["ts"]).split(" ")[-1] if last else "—")
         except Exception:
-            mood, color, label = "warn", "#ef6c00", "مش قادر يقرأ"
-        state.update(mood=mood, color=color, label=label, blink=not state["blink"])
+            mood, color, reason, label = "warn", "#ef6c00", "مش قادر يقرأ البيانات", "—"
+        state.update(mood=mood, color=color, reason=reason or "", label=label,
+                     blink=not state["blink"])
         draw()
         root.after(60000, refresh)
 
@@ -1514,6 +1599,38 @@ def cmd_self_test(cfg=None, log=None):
     check("power actions off by default", safety.get("power_actions_enabled") is False)
     check("dry run on by default", safety.get("dry_run") is True)
     check("never_delete set", safety.get("never_delete") is True)
+
+    # التري: سطر سبب واحد واضح
+    try:
+        tc = sqlite3.connect(":memory:")
+        tc.row_factory = sqlite3.Row
+        tc.executescript(SCHEMA)
+        try:
+            tc.execute("ALTER TABLE findings ADD COLUMN short_ar TEXT")
+        except Exception:
+            pass
+        tc.execute("INSERT INTO findings(ts,rule,severity,title_ar,detail_ar,short_ar,acted) "
+                   "VALUES(?,?,?,?,?,?,0)",
+                   (iso(), "temp_big", "low", "مجلد كبير", "تفاصيل", "الملفات المؤقتة 3.1 GB"))
+        tc.execute("INSERT INTO findings(ts,rule,severity,title_ar,detail_ar,short_ar,acted) "
+                   "VALUES(?,?,?,?,?,?,0)",
+                   (iso(), "disk_free", "high", "مساحة القرص خلصت", "تفاصيل", "قرص C: فاضي 3.2 GB"))
+        tc.commit()
+        mood = tray_mood(tc)
+        check("tray mood carries one reason line", len(mood) == 3 and bool(mood[2]), repr(mood))
+        check("tray shows the worst finding, not the count", "قرص C:" in (mood[2] or ""), repr(mood[2]))
+        check("tray mood is alert when something is high", mood[0] == "alert", repr(mood[0]))
+        sev, line = reason_line(tc)
+        check("reason line is the high one", sev == "high" and "قرص C:" in line, repr(line))
+        near = startup_short("OneDrive", 1, iso(now_utc() - timedelta(minutes=3)))
+        far = startup_short("OneDrive", 1, iso(now_utc() - timedelta(days=2)))
+        check("startup line says it came with the restart when it did",
+              ("بعد آخر restart" in near) or boot_time() is None, repr(near))
+        check("startup line does not claim a restart outside the boot window",
+              ("restart" not in far) or boot_time() is None, repr(far))
+        tc.close()
+    except Exception as exc:
+        check("tray reason line tests", False, repr(exc))
 
     print("")
     if failures:
