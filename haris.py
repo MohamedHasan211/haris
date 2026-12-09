@@ -1196,11 +1196,46 @@ def task_action(pyw, script, args):
 
 
 def install_commands(pyw, script):
-    """[(اسم المهمة، سطر التشغيل، الجدولة)] — دالة نقية عشان تتفحص على أي نظام."""
+    """[(اسم المهمة، سطر التشغيل، الجدولة)] — مهمة الفحص بس. المؤشر ليه مسار تاني."""
     return [
         (TASK_WATCH, task_action(pyw, script, "tick"), "/SC MINUTE /MO 30"),
-        (TASK_TRAY, task_action(pyw, script, "tray"), "/SC ONLOGON /RL LIMITED"),
     ]
+
+
+def startup_launcher_path():
+    """ملف المؤشر في فولدر Startup بتاع المستخدم. مش محتاج صلاحيات أعلى."""
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        return None
+    return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "Haris Tray.cmd"
+
+
+def tray_launcher_text(pyw, script):
+    """محتوى ملف التشغيل التلقائي للمؤشر، كنص."""
+    return '@echo off\r\nstart "" "%s" "%s" tray\r\n' % (_p(pyw), _p(script))
+
+
+def install_tray_launcher(pyw, script):
+    target = startup_launcher_path()
+    if target is None:
+        return None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(tray_launcher_text(pyw, script).encode("utf-8"))
+        return target
+    except Exception:
+        return None
+
+
+def remove_tray_launcher():
+    target = startup_launcher_path()
+    if target is None or not target.exists():
+        return None
+    try:
+        target.unlink()
+        return target
+    except Exception:
+        return None
 
 
 def schtasks_command(name, action, schedule):
@@ -1253,6 +1288,17 @@ def cmd_install(cfg, log):
             print("         or right-click run.bat and choose Run as administrator.")
 
     print("")
+    launcher = install_tray_launcher(pyw, script)
+    if launcher is not None:
+        print("OK       tray will start at your next logon")
+        print("         launcher: %s" % _p(launcher))
+        print("         to show it right now, run this line:")
+        print('         "%s" "%s" tray' % (_p(pyw), _p(script)))
+    else:
+        failed.append("tray launcher")
+        print("MISMATCH could not write the tray launcher into the Startup folder.")
+
+    print("")
     print("Running the first full scan...")
     try:
         cmd_now(cfg, log)
@@ -1277,8 +1323,13 @@ def cmd_uninstall(cfg, log, purge=False):
     if IS_WINDOWS:
         for name in (TASK_WATCH, TASK_TRAY):
             ok, out = _run_schtasks('schtasks /Delete /TN "%s" /F' % name)
-            print(("OK       removed task %s" % name) if ok
-                  else ("note     could not remove %s: %s" % (name, out[:200] or "(no message)")))
+            if ok:
+                print("OK       removed task %s" % name)
+            elif name == TASK_WATCH:
+                print("note     could not remove %s: %s" % (name, out[:200] or "(no message)"))
+        removed = remove_tray_launcher()
+        print(("OK       removed tray launcher %s" % _p(removed)) if removed
+              else "note     no tray launcher found in the Startup folder")
     print("")
     print("Your files were not touched. Haris files are still in: %s" % _p(ROOT))
     if purge:
@@ -1390,15 +1441,41 @@ def cmd_self_test(cfg=None, log=None):
         check("task_action accepts WindowsPath and returns str", False, repr(exc))
     try:
         cmds = [schtasks_command(n, a, sch) for n, a, sch in install_commands(win_pyw, win_script)]
-        check("install builds two schtasks commands as plain str",
-              len(cmds) == 2 and all(isinstance(c, str) for c in cmds)
-              and "Haris\\Watch" in cmds[0] and "ONLOGON" in cmds[1], repr(cmds))
+        check("install builds one schtasks command as plain str",
+              len(cmds) == 1 and isinstance(cmds[0], str) and "Haris\\Watch" in cmds[0], repr(cmds))
+        check("no ONLOGON task is created (tray uses the Startup folder)",
+              all("ONLOGON" not in c for c in cmds), repr(cmds))
         check("install command line contains no Path repr",
               all(("WindowsPath(" not in c and "PosixPath(" not in c) for c in cmds), repr(cmds))
         check("install command line carries the full script path",
               all(str(win_script) in c for c in cmds), repr(cmds))
     except Exception as exc:
-        check("install builds two schtasks commands as plain str", False, repr(exc))
+        check("install builds one schtasks command as plain str", False, repr(exc))
+    try:
+        txt = tray_launcher_text(win_pyw, win_script)
+        check("tray launcher is plain text with quoted paths and the tray command",
+              isinstance(txt, str) and ('"%s"' % str(win_pyw)) in txt
+              and ('"%s"' % str(win_script)) in txt and txt.rstrip().endswith("tray"), repr(txt))
+    except Exception as exc:
+        check("tray launcher is plain text with quoted paths and the tray command", False, repr(exc))
+    try:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            old_appdata = os.environ.get("APPDATA")
+            os.environ["APPDATA"] = td
+            try:
+                lp = install_tray_launcher(win_pyw, win_script)
+                wrote = lp is not None and lp.exists() and "haris.py" in lp.read_text(encoding="utf-8")
+                gone = remove_tray_launcher()
+                check("tray launcher writes and removes in the Startup folder",
+                      bool(wrote) and gone is not None and not lp.exists())
+            finally:
+                if old_appdata is None:
+                    os.environ.pop("APPDATA", None)
+                else:
+                    os.environ["APPDATA"] = old_appdata
+    except Exception as exc:
+        check("tray launcher writes and removes in the Startup folder", False, repr(exc))
     spaced = task_action(pathlib.PureWindowsPath("C:\\Program Files\\Python312\\pythonw.exe"),
                          win_script, "tick")
     check("paths with spaces get quoted", '\\"' in spaced, repr(spaced))
