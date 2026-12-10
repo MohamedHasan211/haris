@@ -1962,6 +1962,248 @@ def _run_schtasks(cmd):
         return False, "%s: %s" % (type(exc).__name__, exc)
 
 
+TASK_MARSAD = "Marsad\\Collect"
+
+TASK_XML_TEMPLATE = "\n".join([
+    '<?xml version="1.0" encoding="UTF-16"?>',
+    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+    "  <RegistrationInfo>",
+    "    <Description>@DESCRIPTION@</Description>",
+    "  </RegistrationInfo>",
+    "  <Triggers>",
+    "    <CalendarTrigger>",
+    "      <StartBoundary>@START@</StartBoundary>",
+    "      <Enabled>true</Enabled>",
+    "      <ScheduleByDay>",
+    "        <DaysInterval>1</DaysInterval>",
+    "      </ScheduleByDay>",
+    "      <Repetition>",
+    "        <Interval>@INTERVAL@</Interval>",
+    "        <Duration>P1D</Duration>",
+    "        <StopAtDurationEnd>false</StopAtDurationEnd>",
+    "      </Repetition>",
+    "    </CalendarTrigger>",
+    "  </Triggers>",
+    "  <Principals>",
+    '    <Principal id="Author">',
+    "      <UserId>@USERID@</UserId>",
+    "      <LogonType>InteractiveToken</LogonType>",
+    "      <RunLevel>LeastPrivilege</RunLevel>",
+    "    </Principal>",
+    "  </Principals>",
+    "  <Settings>",
+    "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+    "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+    "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+    "    <AllowHardTerminate>true</AllowHardTerminate>",
+    "    <StartWhenAvailable>true</StartWhenAvailable>",
+    "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>",
+    "    <IdleSettings>",
+    "      <StopOnIdleEnd>false</StopOnIdleEnd>",
+    "      <RestartOnIdle>false</RestartOnIdle>",
+    "    </IdleSettings>",
+    "    <AllowStartOnDemand>true</AllowStartOnDemand>",
+    "    <Enabled>true</Enabled>",
+    "    <Hidden>false</Hidden>",
+    "    <RunOnlyIfIdle>false</RunOnlyIfIdle>",
+    "    <WakeToRun>false</WakeToRun>",
+    "    <ExecutionTimeLimit>PT2H</ExecutionTimeLimit>",
+    "    <Priority>7</Priority>",
+    "  </Settings>",
+    '  <Actions Context="Author">',
+    "    <Exec>",
+    "      <Command>@COMMAND@</Command>",
+    "      <Arguments>@ARGUMENTS@</Arguments>",
+    "      <WorkingDirectory>@WORKDIR@</WorkingDirectory>",
+    "    </Exec>",
+    "  </Actions>",
+    "</Task>",
+])
+
+
+def _xml_escape(text):
+    s = str(text or "")
+    for a, b in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ('"', "&quot;"), ("'", "&apos;")):
+        s = s.replace(a, b)
+    return s
+
+
+def current_user_id():
+    """DOMAIN\\user بتاع الحساب اللي شغال — نفس الحساب اللي المهمة بتتسجل بيه."""
+    user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    domain = os.environ.get("USERDOMAIN") or ""
+    if domain and user:
+        return "%s\\%s" % (domain, user)
+    return user
+
+
+def task_xml(name, pyw, script, args, every_minutes=30, description=None):
+    """XML مهمة كاملة: كل N دقيقة، بتلحق الدورة اللي فاتت أول ما الجهاز يصحى، وما بتصحّيش الجهاز."""
+    start = (datetime.now() + timedelta(minutes=1)).replace(microsecond=0)
+    workdir = Path(script).resolve().parent
+    return (TASK_XML_TEMPLATE
+            .replace("@DESCRIPTION@", _xml_escape(description or ("%s watch" % name)))
+            .replace("@START@", start.strftime("%Y-%m-%dT%H:%M:%S"))
+            .replace("@INTERVAL@", "PT%dM" % int(every_minutes))
+            .replace("@USERID@", _xml_escape(current_user_id()))
+            .replace("@COMMAND@", _xml_escape(_p(pyw)))
+            .replace("@ARGUMENTS@", _xml_escape('"%s" %s' % (_p(script), args)))
+            .replace("@WORKDIR@", _xml_escape(_p(workdir))))
+
+
+def read_task_xml(name):
+    """XML المهمة زي ما هي مسجلة على الجهاز دلوقتي، أو None لو مفيش مهمة بالاسم ده."""
+    try:
+        proc = subprocess.run(["schtasks", "/query", "/tn", name, "/xml"],
+                              capture_output=True, timeout=40)
+    except Exception:
+        return None
+    raw = proc.stdout or b""
+    if not raw.strip():
+        return None
+    text = None
+    for enc in ("utf-16", "utf-16-le", "utf-8", "cp1252"):
+        try:
+            cand = raw.decode(enc)
+        except Exception:
+            continue
+        if "<Task" in cand:
+            text = cand
+            break
+    if text is None:
+        return None
+    i = text.find("<?xml")
+    if i > 0:
+        text = text[i:]
+    return text.strip()
+
+
+def xml_start_when_available(xml_text):
+    """قيمة StartWhenAvailable في XML المهمة: True/False/None لو مش مكتوبة."""
+    if not xml_text:
+        return None
+    m = re.search(r"<StartWhenAvailable>\s*(true|false)\s*</StartWhenAvailable>",
+                  xml_text, re.S | re.I)
+    if not m:
+        return None
+    return m.group(1).lower() == "true"
+
+
+def xml_with_start_when_available(xml_text, on=True):
+    """بيخلي المهمة تلحق أول ما الجهاز يصحى، وبيتأكد إنها ما بتصحّيش الجهاز.
+    بيرجع None لو النص مش XML مهمة."""
+    if not xml_text or "<Settings" not in xml_text or "<Task" not in xml_text:
+        return None
+    val = "true" if on else "false"
+    if re.search(r"<StartWhenAvailable>.*?</StartWhenAvailable>", xml_text, re.S):
+        out = re.sub(r"<StartWhenAvailable>.*?</StartWhenAvailable>",
+                     "<StartWhenAvailable>%s</StartWhenAvailable>" % val, xml_text, flags=re.S)
+    else:
+        m = re.search(r"<Settings[^>]*>", xml_text)
+        out = (xml_text[:m.end()]
+               + "<StartWhenAvailable>%s</StartWhenAvailable>" % val
+               + xml_text[m.end():])
+    if re.search(r"<WakeToRun>.*?</WakeToRun>", out, re.S):
+        out = re.sub(r"<WakeToRun>.*?</WakeToRun>", "<WakeToRun>false</WakeToRun>", out, flags=re.S)
+    else:
+        m = re.search(r"<StartWhenAvailable>.*?</StartWhenAvailable>", out, re.S)
+        out = out[:m.end()] + "<WakeToRun>false</WakeToRun>" + out[m.end():]
+    return out
+
+
+def register_task_xml(name, xml_text):
+    """تسجيل مهمة من XML بـ schtasks — من غير صلاحيات أعلى ومن غير PowerShell."""
+    tmp = Path(os.environ.get("TEMP") or "/tmp") / "haris-task.xml"
+    try:
+        tmp.write_bytes(b"\xff\xfe" + xml_text.encode("utf-16-le"))
+    except Exception as exc:
+        return False, "could not write the task file: %s" % exc
+    try:
+        proc = subprocess.run(["schtasks", "/Create", "/TN", name, "/XML", _p(tmp), "/F"],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        ok = proc.returncode == 0
+        return ok, ((proc.stdout or "") + (proc.stderr or "")).strip()
+    except Exception as exc:
+        return False, "%s: %s" % (type(exc).__name__, exc)
+    finally:
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+
+
+def task_start_when_available(name):
+    """True/False لو المهمة موجودة، وNone لو مش موجودة أو مقدرتش أقراها."""
+    xml = read_task_xml(name)
+    if not xml:
+        return None
+    val = xml_start_when_available(xml)
+    return bool(val) if val is not None else False
+
+
+def fix_task(name, create=None):
+    """بيصلّح مهمة موجودة (أو بيعملها لو مش موجودة) ويرجع تقرير باللي حصل قبل وبعد."""
+    rep = {"name": name, "existed": False, "before": None, "after": None, "ok": False, "note": ""}
+    xml = read_task_xml(name)
+    if not xml:
+        if create is None:
+            rep["note"] = "not registered on this machine"
+            return rep
+        ok, out = register_task_xml(name, create)
+        rep["after"] = task_start_when_available(name)
+        rep["ok"] = bool(ok) and rep["after"] is True
+        rep["note"] = "created from the built-in XML" if ok else (out or "create refused")[:200]
+        return rep
+    rep["existed"] = True
+    rep["before"] = xml_start_when_available(xml)
+    new = xml_with_start_when_available(xml, True)
+    if not new:
+        rep["note"] = "the exported task has no Settings block"
+        return rep
+    ok, out = register_task_xml(name, new)
+    rep["after"] = task_start_when_available(name)
+    rep["ok"] = bool(ok) and rep["after"] is True
+    if not ok:
+        rep["note"] = (out or "re-register refused")[:200]
+    return rep
+
+
+def cmd_tasks(cfg, log, fix=True):
+    """المهام المجدولة: تلحق الدورة اللي فاتت أول ما الجهاز يصحى، وتتراجع بعدها بالقراية."""
+    print("Haris - scheduled tasks")
+    if not IS_WINDOWS:
+        print("MISMATCH this runs on Windows only.")
+        return 1
+    pyw = _pythonw_path()
+    script = Path(__file__).resolve()
+    fresh = task_xml(TASK_WATCH, pyw, script, "tick", every_minutes=30)
+    bad = []
+    for name, create in ((TASK_WATCH, fresh), (TASK_MARSAD, None)):
+        rep = fix_task(name, create) if fix else {
+            "name": name, "existed": bool(read_task_xml(name)),
+            "before": task_start_when_available(name), "after": task_start_when_available(name),
+            "ok": task_start_when_available(name) is True, "note": ""}
+        if rep["after"] is None:
+            print("SKIP     %-18s not registered on this machine" % rep["name"])
+            continue
+        print("%-8s %-18s StartWhenAvailable %s -> %s"
+              % ("OK" if rep["ok"] else "MISMATCH", rep["name"], rep["before"], rep["after"]))
+        if rep["note"]:
+            print("         %s" % rep["note"])
+        if not rep["ok"]:
+            bad.append(rep["name"])
+    print("")
+    print("WakeToRun stays false: a missed run starts when the machine wakes, and the task never")
+    print("wakes the machine itself.")
+    print("To see it yourself: Task Scheduler > Task Scheduler Library > Haris > Watch > Settings,")
+    print("'Run task as soon as possible after a scheduled start is missed' is ticked.")
+    if bad:
+        print("")
+        print("Still not right: %s" % ", ".join(bad))
+        return 1
+    return 0
+
+
 def tree_size_bytes(root):
     total = 0
     for r, _d, files in os.walk(root):
@@ -4510,11 +4752,12 @@ def cmd_install(cfg, log):
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     failed = []
-    for name, action, schedule in install_commands(pyw, script):
-        cmd = schtasks_command(name, action, schedule)
-        ok, out = _run_schtasks(cmd)
-        if ok:
-            print("OK       scheduled %s (%s)" % (name, schedule))
+    for name, _action, schedule in install_commands(pyw, script):
+        xml = task_xml(name, pyw, script, "tick", every_minutes=30)
+        ok, out = register_task_xml(name, xml)
+        cmd = "schtasks /Create /TN \"%s\" /XML <task.xml> /F" % name
+        if ok and task_start_when_available(name) is True:
+            print("OK       scheduled %s (%s, catches up after sleep)" % (name, schedule))
         else:
             failed.append(name)
             print("MISMATCH %s was refused by Windows." % name)
@@ -4876,6 +5119,32 @@ def cmd_self_test(cfg=None, log=None):
               ((proc.stdout or "") + (proc.stderr or "")).strip()[:200])
     except Exception as exc:
         check("the file compiles with zero SyntaxWarning", False, repr(exc))
+    # المهام المجدولة: تلحق الدورة اللي فاتت أول ما الجهاز يصحى، وما بتصحّيش الجهاز
+    _x = task_xml(TASK_WATCH, Path("C:/py/pythonw.exe"), Path("C:/Users/x/haris/haris.py"), "tick", 30)
+    check("the task XML asks Windows to catch up a missed run after sleep",
+          xml_start_when_available(_x) is True, _x[:0])
+    check("the task XML never asks Windows to wake the machine",
+          "<WakeToRun>false</WakeToRun>" in _x)
+    check("the task XML repeats every 30 minutes and runs the tool without admin",
+          "<Interval>PT30M</Interval>" in _x and "LeastPrivilege" in _x and "pythonw.exe" in _x
+          and "haris.py" in _x and "tick" in _x, _x[:0])
+    _exported = ("<Task version=\"1.2\"><Triggers/><Settings>"
+                 "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
+                 "<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>"
+                 "</Settings><Actions/></Task>")
+    _fixed = xml_with_start_when_available(_exported, True)
+    check("an exported task without the setting gets it added",
+          xml_start_when_available(_fixed) is True, str(_fixed)[:120])
+    _off = _exported.replace("<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>",
+                             "<StartWhenAvailable>false</StartWhenAvailable>"
+                             "<WakeToRun>true</WakeToRun>")
+    _on = xml_with_start_when_available(_off, True)
+    check("an exported task with the setting off is flipped on, and WakeToRun is turned off",
+          xml_start_when_available(_on) is True and "<WakeToRun>false</WakeToRun>" in _on, str(_on)[:160])
+    check("something that is not a task XML is refused",
+          xml_with_start_when_available("hello", True) is None
+          and xml_with_start_when_available("", True) is None)
+    check("the tasks command refuses to run outside Windows", cmd_tasks({}, None) == 1)
     check("the update line copies every tool file, not just haris.py",
           all(name in update_line() for name in UPDATE_FILES), update_line()[:120])
     check("the update line copies into the folder the tool actually runs from",
@@ -5266,7 +5535,7 @@ def _guard_std_streams():
 KNOWN_COMMANDS = {"install", "uninstall", "tick", "now", "tray", "report", "dashboard",
                   "query", "export", "analyse", "history", "status", "doctor", "space",
                   "migrate", "fixes", "relocate", "ask", "self-test",
-                  "gui", "shortcut", "update"}
+                  "gui", "shortcut", "update", "tasks"}
 
 
 def main(argv=None):
@@ -5301,6 +5570,8 @@ def _dispatch(cmd, argv, cfg, log):
         return cmd_ask(cfg, log, " ".join(rest), assume_yes=("--yes" in argv[1:]))
     if cmd == "gui":
         return cmd_gui(cfg, log)
+    if cmd == "tasks":
+        return cmd_tasks(cfg, log, fix=("--check" not in argv))
     if cmd == "shortcut":
         return cmd_shortcut(cfg, log, open_now=("--open" in argv))
     if cmd == "update":
